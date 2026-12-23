@@ -1,0 +1,4043 @@
+--[==[
+  Nexium_k_deob.lua  --  deobfuscation pass over Nexium_k.txt
+  The file was already plaintext source: no loadstring chain, no string table,
+  no encoded constants. The only obfuscator residue was the Luraph LPH_*
+  compatibility shim at the top, dead in this build, stripped below.
+  Everything else is byte-identical to the original.
+]==]
+
+-- [deobf] Luraph LPH_* shim removed (no LPH_* symbol is used past this point)
+warn("[Bypass v3.3] Starting...")
+
+
+local C = {
+    pcall = pcall, type = type, typeof = typeof, ipairs = ipairs,
+    next = next, tostring = tostring, tonumber = tonumber, select = select,
+    table = table, string = string, math = math, clock = os.clock,
+    random = math.random, unpack = table.unpack or unpack, debug = debug,
+    bit = bit32 or bit, task = task, spawn = task.spawn, wait = task.wait,
+    find = string.find, lower = string.lower, match = string.match,
+    format = string.format, concat = table.concat, insert = table.insert,
+}
+
+local noop = function(...) return ... end
+local ff = function() return false end
+
+local X = {
+    hookfn    = typeof(hookfunction)    == "function" and hookfunction    or noop,
+    hookmeta  = typeof(hookmetamethod)  == "function" and hookmetamethod  or noop,
+    newcc     = typeof(newcclosure)     == "function" and newcclosure     or function(f) return f end,
+    filtergc  = typeof(filtergc)        == "function" and filtergc        or nil,
+    getgc     = typeof(getgc)           == "function" and getgc           or function() return {} end,
+    getnil    = typeof(getnilinstances) == "function" and getnilinstances or function() return {} end,
+    rawmt     = typeof(getrawmetatable) == "function" and getrawmetatable or nil,
+    clonefn   = typeof(clonefunction)   == "function" and clonefunction   or function(f) return f end,
+    islclosure= typeof(islclosure)      == "function" and islclosure      or function() return true end,
+    iscclosure= typeof(iscclosure)      == "function" and iscclosure      or ff,
+    getnmcm   = typeof(getnamecallmethod) == "function" and getnamecallmethod or function() return "" end,
+    has_hook  = typeof(hookfunction)    == "function",
+    getconn   = typeof(getconnections)  == "function" and getconnections  or function() return {} end,
+    setro     = typeof(setreadonly)     == "function" and setreadonly     or function() end,
+}
+
+if not filtergc then
+    filtergc = function(ftype, filters, returnSingle)
+        local results = {}
+        filters = filters or {}
+        for _, obj in pairs(getgc(true)) do
+            if type(obj) == "function" then
+                local ok, info = pcall(debug.getinfo, obj)
+                if ok and info then
+                    local match = true
+                    if filters.StartLine and info.linedefined ~= filters.StartLine then match = false end
+                    if filters.Source    and info.source      ~= filters.Source     then match = false end
+                    if match then
+                        if returnSingle then return obj end
+                        table.insert(results, obj)
+                    end
+                end
+            end
+        end
+        if returnSingle then return nil end
+        return results
+    end
+end
+
+if not getnilinstances then getnilinstances = function() return {} end end
+
+if not bit32 then bit32 = {} end
+if not bit32.bxor then
+    bit32.bxor = function(a, b)
+        local result, bit = 0, 1
+        while a > 0 or b > 0 do
+            if (a % 2) ~= (b % 2) then result = result + bit end
+            a, b, bit = math.floor(a / 2), math.floor(b / 2), bit * 2
+        end
+        return result
+    end
+end
+
+local _gv = getgenv()
+
+local function _safe(fn, ...)
+    local ok, r = pcall(fn, ...)
+    if ok then return r end
+    return nil
+end
+
+local function P(fn, ...) return pcall(fn, ...) end
+
+local _now = os.clock
+
+local Players   = game:GetService("Players")
+local LP        = Players.LocalPlayer
+local WS        = game:GetService("Workspace")
+local RS        = game:GetService("ReplicatedStorage")
+local MSS       = game:GetService("MemoryStoreService")
+local SG        = game:GetService("StarterGui")
+local CG        = game:GetService("CoreGui")
+local NC        = game:GetService("NetworkClient")
+local RunSvc    = game:GetService("RunService")
+local Lighting  = game:GetService("Lighting")
+local Cam       = WS.CurrentCamera
+local TS        = game:GetService("TeleportService")
+
+local S = {
+    kicks_blocked = 0, net_blocked = 0, gui_blocked = 0,
+    shutdown_blocked = 0, blur_blocked = 0, cam_blocked = 0,
+    humanoid_blocked = 0, health_blocked = 0, tp_blocked = 0,
+    local_script_blocked = 0, heartbeat_restores = 0,
+    socket_drops = 0, debug_hits = 0, hook_hits = 0,
+    string_guard_hits = 0, tamper_blocked = 0,
+    repl_guard = false, replicator_hooked = false,
+    in_nc = false, in_ev = false, in_fs = false,
+}
+
+local KICK_PATTERNS = {
+    "anti cheat detection", "anti_cheat_detection", "i00 tampering",
+    "anti_bypass", "anti-bypass", "handshake", "error code: 267",
+    "error code 267", "you have been kicked", "kicked by",
+    "kicked for", "server kick", "certified hackerman",
+    "exploiting", "unauthorized", "disconnect",
+}
+
+local function isKickPayload(str)
+    if C.type(str) ~= "string" then return false end
+    local lc = C.lower(str)
+    for _, p in C.ipairs(KICK_PATTERNS) do
+        if C.find(lc, p, 1, true) then return true end
+    end
+    return false
+end
+
+local function isTamper(str)
+    if C.type(str) ~= "string" then return false end
+    local lc = C.lower(str)
+    return C.find(lc, "i00", 1, true) or C.find(lc, "tamper", 1, true)
+        or C.find(lc, "anti_bypass", 1, true) or C.find(lc, "anti-bypass", 1, true)
+        or C.find(lc, "handshake", 1, true) or C.find(lc, "debug id", 1, true)
+        or C.find(lc, "267", 1, true)
+end
+
+local HYPHON_DB = {
+    ScriptHash   = "83a1cb9f7d8dc998be5f4725ec7b3b13bb1f7496535d6c019e910c0313367b20a320bd8a53640bccff69934b9b982a92",
+    BytecodeSize = 1615486,
+    TargetFnName = "OWpCsbCTXfeDG",
+}
+
+local _hookRegistry = {}
+local _reapplyBusy = false
+
+local function _registerHook(key, origFn, applier)
+    _hookRegistry[key] = { orig = origFn, applier = applier, ttl = 0 }
+end
+
+local function _reapplyHooks()
+    if _reapplyBusy then return end
+    _reapplyBusy = true
+    local t = _now()
+    for _, entry in pairs(_hookRegistry) do
+        if entry.applier and (entry.ttl == 0 or t > entry.ttl) then
+            pcall(entry.applier)
+            entry.ttl = t + 2
+        end
+    end
+    _reapplyBusy = false
+end
+
+pcall(function()
+    if not X.rawmt then return end
+    local mt = X.rawmt(game)
+    if not mt or not mt.__namecall then return end
+    local old = mt.__namecall
+    mt.__namecall = X.newcc(function(self, ...)
+        if S.in_nc then return old(self, ...) end
+        local okM, method = P(X.getnmcm)
+        if not okM then return old(self, ...) end
+
+        if method == "Kick" then
+            local isPlayer = false
+            P(function() isPlayer = self:IsA("Player") end)
+            if isPlayer then
+                local isLocal = false
+                P(function() isLocal = (self == LP) end)
+                if isLocal then
+                    local msg = (...)
+                    if msg == nil or isKickPayload(C.tostring(msg)) then
+                        S.kicks_blocked = S.kicks_blocked + 1
+                        return nil
+                    end
+                end
+            end
+            return old(self, ...)
+        end
+
+        if method == "Disconnect" then
+            local isNC = false
+            P(function() isNC = (self == NC) end)
+            if isNC then
+                S.net_blocked = S.net_blocked + 1
+                return nil
+            end
+            local name = ""
+            P(function() name = self.Name or "" end)
+            local lc = C.lower(name)
+            if C.find(lc, "replicator", 1, true) or C.find(lc, "networkclient", 1, true) then
+                S.socket_drops = S.socket_drops + 1
+                return nil
+            end
+        end
+
+        if method == "Destroy" then
+            local name = ""
+            P(function() name = self.Name or "" end)
+            local lc = C.lower(name)
+            if C.find(lc, "replicator", 1, true) or C.find(lc, "networkclient", 1, true) then
+                S.socket_drops = S.socket_drops + 1
+                return nil
+            end
+        end
+
+        if method == "Teleport" or method == "TeleportToPlaceInstance"
+           or method == "TeleportAsync" or method == "TeleportPartyAsync" then
+            local isTS = false
+            P(function() isTS = (self == TS) end)
+            if isTS then
+                S.tp_blocked = S.tp_blocked + 1
+                return nil
+            end
+        end
+
+        return old(self, ...)
+    end)
+end)
+
+pcall(function()
+    if not X.has_hook then return end
+    X.hookfn(game.Shutdown, X.newcc(function(...)
+        S.shutdown_blocked = S.shutdown_blocked + 1
+    end))
+end)
+
+pcall(function()
+    local origInfo = C.debug.info
+    if origInfo then
+        C.debug.info = X.newcc(function(f, opt)
+            local ok, info = P(origInfo, f, opt)
+            if not ok then return "=[C]" end
+            if C.type(info) == "string" then
+                local lc = C.lower(info)
+                if C.find(lc, "hyphon", 1, true) or C.find(lc, "adonis", 1, true)
+                   or C.find(lc, "anticheat", 1, true) then
+                    S.debug_hits = S.debug_hits + 1
+                    return "=[C]"
+                end
+            end
+            return info
+        end)
+    end
+end)
+
+pcall(function()
+    local origGetInfo = C.debug.getinfo
+    if origGetInfo then
+        C.debug.getinfo = X.newcc(function(f, opt)
+            local ok, info = P(origGetInfo, f, opt)
+            if not ok or C.type(info) ~= "table" or not info.source then return info end
+            local src = C.lower(info.source or "")
+            if C.find(src, "hyphon", 1, true) or C.find(src, "adonis", 1, true)
+               or C.find(src, "anticheat", 1, true) or C.find(src, "bypass", 1, true) then
+                info.source = "=[C]"; info.what = "C"; info.short_src = "=[C]"
+                S.hook_hits = S.hook_hits + 1
+            end
+            return info
+        end)
+    end
+end)
+
+pcall(function()
+    if C.debug.traceback then
+        local origTB = C.debug.traceback
+        C.debug.traceback = X.newcc(function(msg, lvl)
+            local ok, tb = P(origTB, msg, lvl)
+            if not ok or C.type(tb) ~= "string" then return tb end
+            local lc = C.lower(tb)
+            if C.find(lc, "hyphon", 1, true) or C.find(lc, "adonis", 1, true)
+               or C.find(lc, "anticheat", 1, true) or C.find(lc, "bypass", 1, true) then
+                return msg or "stack traceback: [C]"
+            end
+            return tb
+        end)
+    end
+end)
+
+local function isKickGui(g)
+    if not g or not g.Name then return false end
+    local n = C.lower(C.tostring(g.Name))
+    if n == "disconnected" or C.find(n, "disconnect", 1, true)
+       or C.find(n, "kicked", 1, true) or C.find(n, "kick", 1, true) then
+        return true
+    end
+    return false
+end
+
+local function scanGui(g)
+    local ok, d = P(function() return g:GetDescendants() end)
+    if not ok or not d then return false end
+    for _, x in C.ipairs(d) do
+        if x:IsA("TextLabel") or x:IsA("TextButton") or x:IsA("TextBox") then
+            local ok2, txt = P(function() return x.Text end)
+            if ok2 and C.type(txt) == "string" and isKickPayload(txt) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+C.spawn(function()
+    while C.wait(0.05) do
+        P(function()
+            local pg = LP:FindFirstChild("PlayerGui")
+            if pg then
+                for _, g in C.ipairs(pg:GetChildren()) do
+                    if g:IsA("LocalScript") then
+                        P(function() g:Destroy() end)
+                        S.local_script_blocked = S.local_script_blocked + 1
+                    elseif isKickGui(g) or scanGui(g) then
+                        P(function() g:Destroy() end)
+                        S.gui_blocked = S.gui_blocked + 1
+                        P(function()
+                            local c = LP.Character
+                            if c then
+                                local h = c:FindFirstChildOfClass("Humanoid")
+                                if h then h.Enabled = true end
+                            end
+                        end)
+                        P(function() pg.Enabled = true end)
+                    end
+                end
+            end
+            if CG then
+                for _, g in C.ipairs(CG:GetChildren()) do
+                    if isKickGui(g) then
+                        P(function() g:Destroy() end)
+                        S.gui_blocked = S.gui_blocked + 1
+                    end
+                end
+            end
+        end)
+    end
+end)
+
+C.spawn(function()
+    while C.wait(0.1) do
+        P(function()
+            for _, e in C.ipairs(Lighting:GetChildren()) do
+                if e:IsA("BlurEffect") then
+                    if e.Size > 0 then e.Size = 0; S.blur_blocked = S.blur_blocked + 1 end
+                    if e.Enabled then e.Enabled = false end
+                elseif e:IsA("ColorCorrectionEffect") then
+                    if e.Brightness and e.Brightness < -0.05 then e.Brightness = 0 end
+                    if e.Saturation and (e.Saturation < -0.5 or e.Saturation > 0.5) then e.Saturation = 0 end
+                elseif e:IsA("DepthOfFieldEffect") then
+                    if e.FarIntensity > 0.05 then e.FarIntensity = 0 end
+                end
+            end
+            if Lighting.Brightness < 1 then Lighting.Brightness = 2 end
+        end)
+    end
+end)
+
+C.spawn(function()
+    while C.wait(0.15) do
+        P(function()
+            if Cam.CameraType ~= Enum.CameraType.Custom then
+                Cam.CameraType = Enum.CameraType.Custom
+                S.cam_blocked = S.cam_blocked + 1
+            end
+            local ch = LP.Character
+            local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+            if hum and Cam.CameraSubject ~= hum then
+                Cam.CameraSubject = hum
+                S.cam_blocked = S.cam_blocked + 1
+            end
+        end)
+    end
+end)
+
+C.spawn(function()
+    while C.wait(0.15) do
+        P(function()
+            local ch = LP.Character
+            if not ch then return end
+            local hum = ch:FindFirstChildOfClass("Humanoid")
+            if not hum then return end
+            if not hum.Enabled then
+                hum.Enabled = true
+                S.humanoid_blocked = S.humanoid_blocked + 1
+            end
+            if hum.Health <= 0 then
+                hum.Health = hum.MaxHealth
+                S.health_blocked = S.health_blocked + 1
+            end
+            local pg = LP:FindFirstChild("PlayerGui")
+            if pg and not pg.Enabled then
+                pg.Enabled = true
+                S.heartbeat_restores = S.heartbeat_restores + 1
+            end
+        end)
+    end
+end)
+
+pcall(function()
+    if not X.hookmeta or not X.rawmt then return end
+    local smt = X.rawmt(C.string)
+    if not smt or not smt.__index then return end
+    local old = smt.__index
+    X.hookmeta(C.string, "__index", X.newcc(function(t, k)
+        local v
+        local ok = P(function() v = old(t, k) end)
+        if not ok then return nil end
+        if k == "find" or k == "match" then
+            return X.newcc(function(st, pat, ...)
+                if C.type(st) == "string" and (isKickPayload(st) or isTamper(st)) then
+                    S.string_guard_hits = S.string_guard_hits + 1
+                    return nil
+                end
+                return v(st, pat, ...)
+            end)
+        end
+        return v
+    end))
+end)
+
+local _emOk, _emErr = pcall(function()
+    local legacy = {
+        { fn = "Hyphon_2102",     line = 2102 },
+        { fn = "Hyphon_2247",     line = 2247 },
+        { fn = "Hyphon_2846",     line = 2846 },
+        { fn = "Hyphon_fake_dec", line = 1097 },
+    }
+    for _, slot in ipairs(legacy) do
+        local fn = filtergc("function", { StartLine = slot.line }, true)
+        if type(fn) == "function" then _gv[slot.fn] = fn end
+    end
+
+    if _gv.Hyphon_2102 then
+        local e = _safe(debug.getupvalue, _gv.Hyphon_2102, 1)
+        if type(e) == "function" then _gv.Hyphon_Encode = e end
+        local d = _safe(debug.getupvalue, _gv.Hyphon_2102, 21)
+        if type(d) == "function" then _gv.Hyphon_Decode = d end
+    end
+end)
+
+local _hashVerified = false
+
+pcall(function()
+    local hyphonScript = nil
+    for _, o in pairs(getnilinstances()) do
+        pcall(function()
+            if o:IsA("Script") and #o.Name == 32 and o.Name:match("^%x+$") then
+                hyphonScript = o
+            end
+        end)
+    end
+    _gv.Hyphon_Script = hyphonScript
+
+    if hyphonScript and getscripthash then
+        local h = _safe(getscripthash, hyphonScript)
+        _gv._HyphonScriptHash = h
+        if h == HYPHON_DB.ScriptHash then
+            _hashVerified = true
+        end
+    end
+    if hyphonScript and getscriptbytecode then
+        local bc = _safe(getscriptbytecode, hyphonScript)
+        if bc then _gv._HyphonBytecodeSize = #bc end
+    end
+end)
+
+_gv._HashVerified = _hashVerified
+
+
+pcall(function()
+    local HC = MSS:FindFirstChild("Hyphon_Check")
+    if HC and HC:IsA("RemoteEvent") then
+        local orig = HC.FireServer
+        local applier = function()
+            if HC.Parent then
+                _safe(hookfunction, HC.FireServer, function(s, ...)
+                    return orig(s, ...)
+                end)
+            end
+        end
+        _registerHook("MS_HyphonCheck", orig, applier)
+        applier()
+    end
+end)
+
+pcall(function()
+    if _gv.Hyphon_2247 then
+        local RF = _safe(debug.getupvalue, _gv.Hyphon_2247, 6)
+        if not (typeof(RF) == "Instance" and RF:IsA("RemoteFunction")) then
+            local info = _safe(debug.getinfo, _gv.Hyphon_2247)
+            local nups = info and info.nups or 0
+            for i = 1, math.min(nups, 42) do
+                local _, val = _safe(debug.getupvalue, _gv.Hyphon_2247, i)
+                if typeof(val) == "Instance" and val:IsA("RemoteFunction") then
+                    RF = val
+                    break
+                end
+            end
+        end
+        if typeof(RF) == "Instance" and RF:IsA("RemoteFunction") then
+            local orig = RF.InvokeServer
+            local applier = function()
+                if RF.Parent then
+                    _safe(hookfunction, RF.InvokeServer, function(s, ...)
+                        local a = table.pack(...)
+                        if type(a[1]) == "table" and a[1][1] then
+                            _gv.T1 = a[1][1]
+                            _gv.T2 = a[1][2]
+                            _gv.T3 = a[1][6]
+                            _gv.T4 = a[1][11]
+                        end
+                        return orig(s, ...)
+                    end)
+                end
+            end
+            _registerHook("RF_Invoke", orig, applier)
+            applier()
+        end
+    end
+end)
+
+pcall(function()
+    if bit32 and bit32.bxor and _gv.Hyphon_Script and checkcaller and getcallingscript then
+        local orig = bit32.bxor
+        local applier = function()
+            _safe(hookfunction, bit32.bxor, function(a, b)
+                if not checkcaller() then
+                    local cs = _safe(getcallingscript)
+                    if cs == _gv.Hyphon_Script then
+                        return task.wait(9e9)
+                    end
+                end
+                return orig(a, b)
+            end)
+        end
+        _registerHook("BXOR", orig, applier)
+        applier()
+    end
+end)
+
+local function _clampHomeless()
+    local n = 0
+    pcall(function()
+        for _, obj in pairs(getgc(true)) do
+            pcall(function()
+                if typeof(obj) == "table" then
+                    local md = rawget(obj, "MaxDistance")
+                    if type(md) == "number" and md < 9e9 then
+                        obj.MaxDistance = 9e9
+                        n = n + 1
+                    end
+                    local H = rawget(obj, "Homeless")
+                    if typeof(H) == "table" and rawget(H, "MaxDistance") ~= nil then
+                        H.MaxDistance = 9e9
+                        n = n + 1
+                    end
+                end
+            end)
+        end
+    end)
+    return n
+end
+
+_gv._HomelessClamped = _clampHomeless()
+
+task.spawn(function()
+    while true do
+        task.wait(3)
+        _safe(_reapplyHooks)
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(6)
+        _safe(_clampHomeless)
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(60)
+        pcall(function()
+            if _gv.Hyphon_Script and getscripthash then
+                local h = _safe(getscripthash, _gv.Hyphon_Script)
+                if h and h ~= HYPHON_DB.ScriptHash then
+                    _gv._HashChanged = true
+                    _gv._NewHash = h
+                end
+            end
+        end)
+    end
+end)
+
+_gv.HyphonReady     = true
+_gv.Emulator_Set    = true
+_gv._EmulatingDone  = true
+_gv._BypassFinished = true
+_gv.AntiCheatBypass = true
+_gv.BypassVersion   = "v3.3-FORTRESS"
+_gv._BYPASS = {
+    version    = "3.3",
+    hash       = HYPHON_DB.ScriptHash,
+    verified   = _hashVerified,
+    scriptName = _gv.Hyphon_Script and _gv.Hyphon_Script.Name or "none",
+    target     = HYPHON_DB.TargetFnName,
+    defensive  = {
+        kicks_blocked = S.kicks_blocked,
+        net_blocked = S.net_blocked,
+        gui_blocked = S.gui_blocked,
+        blur_blocked = S.blur_blocked,
+        cam_blocked = S.cam_blocked,
+        humanoid_blocked = S.humanoid_blocked,
+        debug_spoofed = S.debug_hits,
+    },
+}
+
+warn("[Bypass v3.3] Emulating Successfully | Hash:" .. (_hashVerified and "VERIFIED" or "UNVERIFIED") .. " | " .. tostring(_gv.BypassVersion))
+
+local VirtualUser = game:GetService("VirtualUser")
+task.spawn(function()
+    while true do
+        task.wait(15)
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end)
+
+local startTime = tick()
+
+_G.AutoCook            = false
+_G.SpeedEnabled        = false
+_G.TotalMS             = 0
+_G.MissingItem         = nil
+_G.AutoSell            = false
+_G.BuyAmount           = 1
+_G.AutoFully           = false
+_G.IsBatchActive       = false
+_G.SelectedAPT         = nil
+_G.IsTeleporting       = false
+_G.IsPaused            = false
+_G.TrackerEnabled      = false
+_G.InstantInteract     = false
+_G.IsCookingOrLerping  = false
+_G.DeathMonitorEnabled = true
+_G.LastKnownPosition   = nil
+_G.CardSwiped          = 0
+_G.TotalChipsSold      = 0
+_G.TargetPotPrompt     = nil
+_G.TargetPotPos        = nil
+_G.farmStartTime       = nil
+_G.startMoney          = nil
+_G.TotalSold           = 0
+_G.AutoRobCars         = false
+_G.CarsRobbed          = 0
+_G.IsRobbingCars       = false
+stopReq                = false
+_ObjectsCleaned        = false
+deathMonitorRunning    = false
+_G.GoalCashOn          = false
+_G.GoalCashAmount      = 25000
+
+local LP  = game:GetService("Players").LocalPlayer
+local UIS = game:GetService("UserInputService")
+local VIM = game:GetService("VirtualInputManager")
+local RS  = game:GetService("RunService")
+local CAM = workspace.CurrentCamera
+
+local _tpScreen = nil
+local function ShowTeleportScreen()
+    return
+end
+local function _oldShowTeleportScreen()
+    pcall(function()
+        if _tpScreen and _tpScreen.Parent then return end
+        local pg = LP:WaitForChild("PlayerGui", 3)
+        if not pg then return end
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "NEXIUM_TPScreen"
+        sg.DisplayOrder = 999
+        sg.IgnoreGuiInset = true
+        sg.ResetOnSpawn = false
+        local bg = Instance.new("Frame")
+        bg.Size = UDim2.new(1, 0, 1, 0)
+        bg.Position = UDim2.new(0, 0, 0, 0)
+        bg.BackgroundColor3 = Color3.new(0, 0, 0)
+        bg.BackgroundTransparency = 0
+        bg.BorderSizePixel = 0
+        bg.Parent = sg
+        local txt = Instance.new("TextLabel")
+        txt.Size = UDim2.new(1, 0, 0, 60)
+        txt.Position = UDim2.new(0, 0, 0.45, 0)
+        txt.BackgroundTransparency = 1
+        txt.Text = "NEXIUM Teleporting Wait..."
+        txt.TextColor3 = Color3.new(1, 1, 1)
+        txt.TextSize = 28
+        txt.Font = Enum.Font.GothamBold
+        txt.Parent = bg
+        sg.Parent = pg
+        _tpScreen = sg
+    end)
+end
+
+local function HideTeleportScreen()
+    return
+end
+local function _oldHideTeleportScreen()
+    pcall(function()
+        if _tpScreen and _tpScreen.Parent then
+            _tpScreen:Destroy()
+        end
+        _tpScreen = nil
+    end)
+end
+
+task.spawn(function()
+    while true do
+        task.wait(0.3)
+        if _G.IsTeleporting then
+            if not _tpScreen or not _tpScreen.Parent then
+                ShowTeleportScreen()
+            end
+        else
+            if _tpScreen and _tpScreen.Parent then
+                HideTeleportScreen()
+            end
+        end
+    end
+end)
+
+local function holdFirePrompt(prompt, maxWait)
+    if not prompt or not prompt.Parent then return false end
+    maxWait = maxWait or 5
+    prompt.MaxActivationDistance = 999
+    prompt.RequiresLineOfSight = false
+    local oldHold = prompt.HoldDuration
+    if oldHold < 0.3 then prompt.HoldDuration = 0.4 end
+    local fired = false
+    local conn = prompt.Triggered:Connect(function() fired = true end)
+    pcall(function()
+        VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+    end)
+    local t0 = tick()
+    while not fired and (tick() - t0) < maxWait do
+        task.wait(0.05)
+    end
+    pcall(function()
+        VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+    end)
+    conn:Disconnect()
+    if not fired then
+        prompt.HoldDuration = 0
+        pcall(function() fireproximityprompt(prompt) end)
+    end
+    return fired
+end
+
+local LOCS = {
+    {Name = "APT 4",        Pos = Vector3.new(1018.98, 10.09, 216.00)},
+    {Name = "APT 2",        Pos = Vector3.new(929.24,  10.09, 73.50)},
+    {Name = "APT 3",        Pos = Vector3.new(1019.41, 10.09, 243.86)},
+    {Name = "APT 1",        Pos = Vector3.new(1202,    3,    -223)},
+    -- Kernware sell/shop (más cerca del NPC)
+    {Name = "MARSHMALLOW",  Pos = Vector3.new(510.6739, 3.5751, 598.7626)},
+    {Name = "DEALERSHIP",   Pos = Vector3.new(729,     3,     445)},
+    {Name = "BOX",          Pos = Vector3.new(-574.07, 3.78, -76.64)},
+    {Name = "APT 6",        Pos = Vector3.new(1108.55, 10.09, 455.08)},
+}
+
+local APT2_COOK_POS = Vector3.new(926.73,  -3, 36.21)
+local APT3_COOK_POS = Vector3.new(981.28,  -3, 248.20)
+local APT4_COOK_POS = Vector3.new(981.74,  -3, 219.18)
+local APT6_COOK_POS = Vector3.new(1145.05, -3, 451.48)
+
+local COMBAT_TIMEOUT = 30
+function waitCombatClear(timeout)
+    timeout = timeout or COMBAT_TIMEOUT
+    if LP:GetAttribute("InCombat") ~= true then return true end
+    local deadline = os.clock() + timeout
+    while LP:GetAttribute("InCombat") == true do
+        if stopReq or getgenv().STOP_ALL then return false end
+        if os.clock() > deadline then
+            pcall(function() LP:SetAttribute("InCombat", false) end)
+            return false
+        end
+        task.wait(0.1)
+    end
+    return true
+end
+
+local function stepGuard()
+    if LP:GetAttribute("InCombat") == true then
+        local char = LP.Character
+        local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+        local holdCF = hrp and hrp.CFrame
+        waitCombatClear(COMBAT_TIMEOUT)
+        if holdCF and hrp and hrp.Parent then
+            pcall(function()
+                hrp.CFrame = holdCF
+                hrp.AssemblyLinearVelocity = Vector3.zero
+                hrp.AssemblyAngularVelocity = Vector3.zero
+            end)
+        end
+        return true
+    end
+    return false
+end
+
+local function TweenPosition(hrp, targetPos, duration)
+    if not hrp or not targetPos then return false end
+    _G.IsCookingOrLerping = true
+    local char = LP.Character
+    if not char or not char.Parent then _G.IsCookingOrLerping = false return false end
+    pcall(function() hrp:SetNetworkOwner(LP) end)
+    local TOLERANCE = 3
+    local startPos  = hrp.Position
+    local remaining = (startPos - targetPos).Magnitude
+    if remaining <= TOLERANCE then _G.IsCookingOrLerping = false return true end
+    local elapsed = 0
+    local step    = 0.05
+    while elapsed < duration do
+        if stopReq then _G.IsCookingOrLerping = false return false end
+        elapsed = elapsed + step
+        local alpha  = math.min(elapsed / duration, 1)
+        local newPos = startPos + (targetPos - startPos) * alpha
+        pcall(function()
+            char:PivotTo(CFrame.new(newPos))
+            hrp.AssemblyLinearVelocity  = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end)
+        task.wait(step)
+    end
+    pcall(function()
+        char:PivotTo(CFrame.new(targetPos))
+        hrp.AssemblyLinearVelocity  = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+    end)
+    task.wait(0.2)
+    _G.IsCookingOrLerping = false
+    return (hrp.Position - targetPos).Magnitude < 8
+end
+
+local function GetCharacter()
+    if not LP or not LP.Parent then return nil end
+    local char = LP.Character
+    if not char then return nil end
+    return char
+end
+
+local function GetHumanoidRootPart()
+    local char = GetCharacter()
+    if not char then return nil end
+    return char:FindFirstChild("HumanoidRootPart")
+end
+
+local _rng = Random.new(tick() * 1e6 % 2^31)
+local function _jitter(base, spread) return base + _rng:NextNumber(-spread, spread) end
+
+local DeathTeleportBusy = false
+
+local function DeathTeleport(target)
+    if DeathTeleportBusy or _G.IsTeleporting then return false end
+    DeathTeleportBusy = true
+    _G.IsTeleporting  = true
+    ShowTeleportScreen()
+
+    local targetPos
+    local t = typeof(target)
+    if t == "CFrame"  then targetPos = target.Position
+    elseif t == "Vector3" then targetPos = target
+    else targetPos = Vector3.new(target.X, target.Y, target.Z) end
+
+    task.spawn(function()
+        local LP = game:GetService("Players").LocalPlayer
+        local char = LP.Character
+        local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp then pcall(function()
+            hrp.AssemblyLinearVelocity  = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end) end
+        task.wait(_jitter(0.075, 0.035))
+        if hrp and hrp.Parent then
+            local voidX = 9e9 + _rng:NextInteger(0, 999999)
+            local voidY = 9e9 + _rng:NextInteger(0, 999999)
+            local voidZ = 9e9 + _rng:NextInteger(0, 999999)
+            pcall(function() hrp.CFrame = CFrame.new(voidX, voidY, voidZ) end)
+        end
+        local oldChar = LP.Character
+        local newChar = nil
+        local deadline = os.clock() + _jitter(14, 2)
+        while os.clock() < deadline do
+            task.wait(0.08 + _rng:NextNumber(0, 0.04))
+            local c = LP.Character
+            if c and c ~= oldChar and c:IsDescendantOf(workspace) then
+                local r = c:FindFirstChild("HumanoidRootPart")
+                if r then newChar = c; break end
+            end
+        end
+        if not newChar then DeathTeleportBusy = false _G.IsTeleporting = false HideTeleportScreen() return end
+        task.wait(_jitter(0.42, 0.12))
+        local newHrp = newChar:FindFirstChild("HumanoidRootPart")
+        if not newHrp then DeathTeleportBusy = false _G.IsTeleporting = false HideTeleportScreen() return end
+        local lv = newHrp.CFrame.LookVector
+        if lv.X ~= lv.X or (lv.X == 0 and lv.Y == 0 and lv.Z == 0) then lv = Vector3.new(0,0,-1) end
+        local targetCF = CFrame.new(targetPos, targetPos + lv)
+        pcall(function() newHrp.CFrame = targetCF end)
+        task.wait(_jitter(0.28, 0.08))
+        DeathTeleportBusy = false
+        _G.IsTeleporting  = false
+        HideTeleportScreen()
+    end)
+    return true
+end
+
+local _lastRecover = 0
+local function RecoverMotor()
+    local _now = os.clock()
+    if _now - _lastRecover < 1.5 then return end
+    _lastRecover = _now
+    pcall(function()
+        local c = LP.Character
+        if not c then return end
+        local h = c:FindFirstChildOfClass("Humanoid")
+        if not h then return end
+        local vList    = workspace:FindFirstChild("Vehicles")
+        local bikeName = LP.Name .. "'s Car"
+        local bike     = vList and vList:FindFirstChild(bikeName)
+        if not bike then bike = workspace:FindFirstChild(bikeName, true) end
+        if not bike then return end
+        local ds = bike:FindFirstChild("DriveSeat") or bike:FindFirstChildWhichIsA("Seat")
+        if not ds then return end
+        if h.SeatPart ~= ds then
+            for _ = 1, 30 do
+                if h.SeatPart == ds then break end
+                pcall(function() ds:Sit(h) end)
+                task.wait(0.2)
+            end
+        end
+        local root = bike.PrimaryPart or ds
+        if root then pcall(function()
+            root.AssemblyLinearVelocity  = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+        end) end
+    end)
+end
+
+local _noclipStore = {}
+
+local function isWallPartName(n)
+    if n:find("TP_MotorWall") then return true end
+    if n:find("TP_Wall")      then return true end
+    if n == "TP_Wall_Bawah" or n == "TP_Wall_Atas" or n == "TP_Wall_FirePrompt" then return true end
+    return false
+end
+
+local function isMotorPart(part, motorRoot)
+    if not part or not motorRoot then return false end
+    if part == motorRoot then return true end
+    if motorRoot.Parent and part:IsDescendantOf(motorRoot.Parent) then return true end
+    if part:IsA("Seat") or part:IsA("VehicleSeat") then return true end
+    for _, weld in ipairs(part:GetChildren()) do
+        if weld:IsA("Weld") or weld:IsA("WeldConstraint") or weld:IsA("Motor6D") then
+            local p0 = weld.Part0
+            local p1 = weld.Part1
+            if p0 and (p0:IsA("Seat") or p0:IsA("VehicleSeat")) then return true end
+            if p1 and (p1:IsA("Seat") or p1:IsA("VehicleSeat")) then return true end
+        end
+    end
+    if part:FindFirstChildWhichIsA("Seat", true) then return true end
+    return false
+end
+
+local function noclipAroundMotor(motorRoot, radius)
+    radius = radius or 10
+    if not motorRoot or not motorRoot.Parent then return end
+    local char     = LP.Character
+    local seatPart = nil
+    if char then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then seatPart = hum.SeatPart end
+    end
+    local params = OverlapParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local exclude = {}
+    if motorRoot.Parent then exclude[#exclude+1] = motorRoot.Parent end
+    if char           then exclude[#exclude+1] = char end
+    if seatPart then
+        exclude[#exclude+1] = seatPart
+        if seatPart.Parent then exclude[#exclude+1] = seatPart.Parent end
+    end
+    params.FilterDescendantsInstances = exclude
+    local ok, parts = pcall(function()
+        return workspace:GetPartBoundsInBox(motorRoot.CFrame, Vector3.new(radius,radius,radius), params)
+    end)
+    if not ok or not parts then return end
+    for _, p in ipairs(parts) do
+        if p:IsA("BasePart") and p.CanCollide and not _noclipStore[p] then
+            if isWallPartName(p.Name) then continue end
+            if isMotorPart(p, motorRoot) then continue end
+            local skip = false
+            for _, w in ipairs(p:GetChildren()) do
+                if w:IsA("Weld") or w:IsA("WeldConstraint") then
+                    local other = (w.Part0 == p) and w.Part1 or w.Part0
+                    if other and char and other:IsDescendantOf(char) then skip = true; break end
+                end
+            end
+            if skip then continue end
+            _noclipStore[p] = true
+            pcall(function() p.CanCollide = false end)
+        end
+    end
+end
+
+local function restoreNoclip()
+    for p in pairs(_noclipStore) do
+        if p and p.Parent then pcall(function() p.CanCollide = true end) end
+    end
+    _noclipStore = {}
+end
+
+local function StartDeathMonitor()
+    if deathMonitorRunning then return end
+    deathMonitorRunning = true
+    task.spawn(function()
+        while _G.DeathMonitorEnabled and (_G.AutoFully or _G.AutoCook) do
+            task.wait(5)
+            pcall(function()
+                local char = GetCharacter()
+                if not char then
+                    _G.IsCookingOrLerping = false
+                    LP:Kick("phone died mid goon=you died while farming")
+                    return
+                end
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                if not hum or hum.Health <= 0 then
+                    _G.IsCookingOrLerping = false
+                    LP:Kick("phone died mid goon=you died while farming")
+                    return
+                end
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                if hrp then _G.LastKnownPosition = hrp.Position end
+            end)
+        end
+        deathMonitorRunning = false
+    end)
+end
+
+local globalWallPart = nil
+
+local function GetOrCreateWallPart(posX, posZ)
+    if globalWallPart and globalWallPart.Parent then return globalWallPart end
+    local wall = Instance.new("Part")
+    wall.Size        = Vector3.new(2048, 5, 2048)
+    wall.Position    = Vector3.new(posX, -9, posZ)
+    wall.Anchored    = true
+    wall.CanCollide  = true
+    wall.Transparency = 0.3
+    wall.Color       = Color3.fromRGB(255, 255, 255)
+    wall.Material    = Enum.Material.Neon
+    wall.Parent      = workspace
+    globalWallPart   = wall
+    local glow = Instance.new("PointLight")
+    glow.Color = Color3.fromRGB(255, 255, 255)
+    glow.Brightness = 2
+    glow.Range = 30
+    glow.Parent = wall
+    return wall
+end
+
+local function DestroyGlobalWall()
+    if globalWallPart and globalWallPart.Parent then
+        pcall(function() globalWallPart:Destroy() end)
+        globalWallPart = nil
+    end
+end
+
+local function TeleportToY(targetY, duration)
+    duration = duration or 0.3
+    local char = GetCharacter()
+    if not char then return false end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    _G.IsCookingOrLerping = true
+    local startY  = hrp.Position.Y
+    local elapsed = 0
+    local step    = 0.05
+    local connection
+    local done = false
+    connection = game:GetService("RunService").Heartbeat:Connect(function(dt)
+        if done then connection:Disconnect() return end
+        elapsed = elapsed + dt
+        local alpha = math.min(elapsed / duration, 1)
+        local newY  = startY + (targetY - startY) * alpha
+        pcall(function()
+            local currentPos = hrp.Position
+            char:PivotTo(CFrame.new(currentPos.X, newY, currentPos.Z))
+            hrp.AssemblyLinearVelocity  = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end)
+        if alpha >= 1 then done = true; connection:Disconnect() end
+    end)
+    local timeout = os.clock() + duration + 0.5
+    repeat task.wait() until done or os.clock() > timeout
+    _G.IsCookingOrLerping = false
+    return true
+end
+
+-- Underground Baseplate TP System
+
+local _ncBaseplates       = {}
+local _ncBaseplateReady   = false
+local _ncBaseplateInst    = nil
+local _ncBaseplateConn    = nil
+local _ncFloorCache       = {}
+local _ncNoclipActive     = false
+local _ncNoclipBound      = false
+local _ncCollideCache     = {}
+local _ncTeleportMutex    = false
+local _ncTeleportCounter  = 0
+
+local function NC_SpawnBaseplate()
+    _ncBaseplateReady = false
+    if _ncBaseplateInst then
+        pcall(function() _ncBaseplateInst:Destroy() end)
+        _ncBaseplateInst = nil
+    end
+    if _ncBaseplateConn then
+        _ncBaseplateConn:Disconnect()
+        _ncBaseplateConn = nil
+    end
+    local bp = Instance.new("Part")
+    bp.Name         = "UndergroundBP_Moving"
+    bp.Size         = Vector3.new(28, 6, 28) -- pequeña
+    bp.Anchored     = true
+    bp.CanCollide   = true
+    bp.CanTouch     = false
+    bp.CanQuery     = false
+    bp.Color        = Color3.fromRGB(255, 255, 255)
+    bp.Material     = Enum.Material.Neon
+    bp.Transparency = 0.2
+    bp.CastShadow   = false
+    local char = LP.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    local px   = hrp and hrp.Position.X or 0
+    local pz   = hrp and hrp.Position.Z or 0
+    bp.CFrame  = CFrame.new(px, -13, pz)
+    bp.Parent  = workspace
+    _ncBaseplateInst    = bp
+    _ncBaseplates[bp]   = true
+    -- Sigue al jugador (tween normal)
+    _ncBaseplateConn = game:GetService("RunService").Heartbeat:Connect(function()
+        if not bp or not bp.Parent then return end
+        local c = LP.Character
+        if not c then return end
+        local h = c:FindFirstChild("HumanoidRootPart")
+        if not h then return end
+        bp.CFrame = CFrame.new(h.Position.X, -13, h.Position.Z)
+    end)
+    -- Wait up to 1s for baseplate to be ready
+    local deadline = tick() + 1
+    while tick() < deadline do
+        if bp and bp.Parent and bp.Anchored then
+            local ok = pcall(function() return bp.CFrame end)
+            if ok then
+                _ncBaseplateReady = true
+                break
+            end
+        end
+        task.wait(0.01)
+    end
+end
+
+local function NC_IsPlatformReady()
+    return _ncBaseplateReady and _ncBaseplateInst ~= nil and _ncBaseplateInst.Parent ~= nil
+end
+
+local function NC_DeleteBaseplates()
+    if _G.KeepTweenBaseplate then return end
+    for bp in pairs(_ncBaseplates) do
+        if bp and bp.Parent then
+            pcall(function() bp:Destroy() end)
+        end
+    end
+    _ncBaseplates = {}
+    if _ncBaseplateConn then
+        _ncBaseplateConn:Disconnect()
+        _ncBaseplateConn = nil
+    end
+    _ncBaseplateInst  = nil
+    _ncBaseplateReady = false
+end
+
+local function NC_DisableFloorCollisions()
+    _ncFloorCache = {}
+    local char = LP.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    local py   = hrp and hrp.Position.Y or 0
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and string.lower(obj.Name) == "floor" then
+            if obj.Position.Y <= py + 15 then
+                table.insert(_ncFloorCache, obj)
+                pcall(function() obj.CanCollide = false end)
+            end
+        end
+    end
+end
+
+local function NC_RestoreFloorCollisions()
+    for _, obj in ipairs(_ncFloorCache) do
+        if obj and obj.Parent then
+            pcall(function() obj.CanCollide = true end)
+        end
+    end
+    _ncFloorCache = {}
+end
+
+local function NC_SetNoclip(enabled)
+    _ncNoclipActive = enabled
+    if enabled then
+        -- Cache which parts had CanCollide
+        _ncCollideCache = {}
+        local char = LP.Character
+        if char then
+            for _, p in pairs(char:GetDescendants()) do
+                if p:IsA("BasePart") and p.CanCollide then
+                    _ncCollideCache[p.Name] = true
+                end
+            end
+        end
+        if not _ncNoclipBound then
+            _ncNoclipBound = true
+            game:GetService("RunService"):BindToRenderStep("Nexium_Noclip", 400, function()
+                if not _ncNoclipActive then return end
+                local c = LP.Character
+                if not c then return end
+                local hum = c:FindFirstChildOfClass("Humanoid")
+                if not hum or hum.Health <= 0 then return end
+                for _, p in pairs(c:GetDescendants()) do
+                    if p:IsA("BasePart") then
+                        pcall(function() p.CanCollide = false end)
+                    end
+                end
+                local bp = LP:FindFirstChild("Backpack")
+                if bp then
+                    for _, tool in pairs(bp:GetChildren()) do
+                        if tool:IsA("Tool") then
+                            for _, p in pairs(tool:GetDescendants()) do
+                                if p:IsA("BasePart") then
+                                    pcall(function() p.CanCollide = false end)
+                                end
+                            end
+                        end
+                    end
+                end
+            end)
+        end
+    else
+        game:GetService("RunService"):UnbindFromRenderStep("Nexium_Noclip")
+        _ncNoclipBound = false
+        -- Restore CanCollide
+        local char = LP.Character
+        if char then
+            for _, p in pairs(char:GetDescendants()) do
+                if p:IsA("BasePart") and _ncCollideCache[p.Name] then
+                    pcall(function() p.CanCollide = true end)
+                end
+            end
+        end
+    end
+end
+
+-- Spawn baseplate and wait for ready (with cancel token support)
+local function NC_SpawnAndWait()
+    NC_SpawnBaseplate()
+    local deadline = tick() + 2
+    while tick() < deadline do
+        if stopReq then return false end
+        if NC_IsPlatformReady() then return true end
+        task.wait(0.02)
+    end
+    return false
+end
+
+-- Helper: get valid character with HRP
+local function NC_GetCharHRP(timeout)
+    local deadline = os.clock() + (timeout or 3)
+    repeat
+        local c = LP.Character
+        local hum = c and c:FindFirstChildOfClass("Humanoid")
+        local hrp = c and c:FindFirstChild("HumanoidRootPart")
+        if c and c.Parent and hum and hum.Health > 0 and hrp and hrp.Parent then
+            return c, hum, hrp
+        end
+        task.wait(0.05)
+    until os.clock() >= deadline
+    return nil, nil, nil
+end
+
+-- Step-based horizontal movement underground
+local function NC_MoveHorizontal(targetXZ, cancelCheck)
+    local stepSpeed = 1.5  -- units per step
+    local stepTime  = 0.042
+    local _, _, hrp = NC_GetCharHRP(3)
+    if not hrp then return false end
+    local dist = (targetXZ - hrp.Position).Magnitude
+    local floorRestored = false
+    while dist > stepSpeed do
+        if stopReq or (cancelCheck and cancelCheck()) then return false end
+        _, _, hrp = NC_GetCharHRP(3)
+        if not hrp then return false end
+        dist = (targetXZ - hrp.Position).Magnitude
+        -- Restore floors when close (within 10 studs)
+        if not floorRestored and dist <= 10 then
+            NC_RestoreFloorCollisions()
+            floorRestored = true
+        end
+        if dist <= stepSpeed then break end
+        local dir = (targetXZ - hrp.Position).Unit
+        hrp.CFrame = CFrame.new(hrp.Position + dir * stepSpeed)
+        task.wait(stepTime)
+    end
+    if stopReq or (cancelCheck and cancelCheck()) then return false end
+    _, _, hrp = NC_GetCharHRP(3)
+    if hrp then
+        hrp.CFrame = CFrame.new(targetXZ)
+        if not floorRestored then
+            NC_RestoreFloorCollisions()
+        end
+    else
+        if not floorRestored then NC_RestoreFloorCollisions() end
+        return false
+    end
+    return true
+end
+
+-- Main underground tween (baseplate + noclip + lerp)
+local function NC_UndergroundTween(destination)
+    -- Wait for any active tween to finish (mutex)
+    local waitStart = tick()
+    while _ncTeleportMutex and tick() - waitStart < 30 do
+        task.wait(0.05)
+    end
+    _ncTeleportMutex = true
+    _ncTeleportCounter = _ncTeleportCounter + 1
+    local myCounter = _ncTeleportCounter
+
+    local baseplateSpawned = false
+    local function cleanup()
+        if baseplateSpawned then
+            pcall(NC_DeleteBaseplates)
+            pcall(NC_RestoreFloorCollisions)
+            baseplateSpawned = false
+        end
+        _ncTeleportMutex = false
+        NC_SetNoclip(false)
+        _G.IsCookingOrLerping = false
+        _G.IsTeleporting = false
+        HideTeleportScreen()
+    end
+
+    _G.IsCookingOrLerping = true
+    _G.IsTeleporting = true
+    ShowTeleportScreen()
+    NC_SetNoclip(true)
+
+    -- Spawn baseplate
+    if not NC_SpawnAndWait() then
+        cleanup()
+        return false
+    end
+    baseplateSpawned = true
+
+    -- Disable floor collisions
+    NC_DisableFloorCollisions()
+
+    local _, _, hrp = NC_GetCharHRP(3)
+    if not hrp then cleanup(); return false end
+    if stopReq then cleanup(); return false end
+
+    -- Check platform
+    if not NC_IsPlatformReady() then cleanup(); return false end
+
+    -- Lerp DOWN to Y=-7
+    local startPos = hrp.Position
+    local downTarget = Vector3.new(startPos.X, -7, startPos.Z)
+    local downDist = (downTarget - startPos).Magnitude
+    local downSteps = math.max(12, math.floor(downDist / 0.2))
+    for step = 1, downSteps do
+        if stopReq then cleanup(); return false end
+        if not NC_IsPlatformReady() then cleanup(); return false end
+        _, _, hrp = NC_GetCharHRP(3)
+        if not hrp then cleanup(); return false end
+        local alpha = step / downSteps
+        local pos = startPos:Lerp(downTarget, alpha)
+        hrp.CFrame = CFrame.new(pos)
+        task.wait(0.008)
+    end
+    if stopReq then cleanup(); return false end
+    _, _, hrp = NC_GetCharHRP(3)
+    if hrp then hrp.CFrame = CFrame.new(downTarget) end
+    task.wait(0.3)
+
+    -- Horizontal movement at Y=-5
+    local horizTarget = Vector3.new(destination.X, -5, destination.Z)
+    local horizOK = NC_MoveHorizontal(horizTarget, function() return stopReq end)
+    if not horizOK or stopReq then cleanup(); return false end
+
+    -- Lerp UP a la Y exacta (sin golpecito / overshoot)
+    _, _, hrp = NC_GetCharHRP(3)
+    if not hrp then cleanup(); return false end
+    local destY = destination.Y
+    if not destY or destY ~= destY then destY = 3.575 end
+    -- subir suave a Y exacta del destino (Kernware)
+    local underPos = Vector3.new(destination.X, hrp.Position.Y, destination.Z)
+    local upTarget = Vector3.new(destination.X, destY, destination.Z)
+    local upDist = math.abs(upTarget.Y - underPos.Y)
+    local upSteps = math.max(20, math.floor(upDist / 0.15))
+    for step = 1, upSteps do
+        if stopReq then cleanup(); return false end
+        if not NC_IsPlatformReady() then cleanup(); return false end
+        _, _, hrp = NC_GetCharHRP(3)
+        if not hrp then cleanup(); return false end
+        local alpha = step / upSteps
+        -- ease-out para no rebotar
+        local ease = 1 - (1 - alpha) * (1 - alpha)
+        local pos = underPos:Lerp(upTarget, ease)
+        hrp.CFrame = CFrame.new(pos)
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        task.wait(0.012)
+    end
+    _, _, hrp = NC_GetCharHRP(3)
+    if hrp then
+        hrp.CFrame = CFrame.new(upTarget)
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        task.wait(0.2)
+        _, _, hrp = NC_GetCharHRP(3)
+        if hrp then
+            hrp.CFrame = CFrame.new(upTarget)
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end
+    end
+    task.wait(0.1)
+
+    -- Cleanup
+    local result = true
+    cleanup()
+
+    -- Delayed safety cleanup
+    task.spawn(function()
+        task.wait(1.5)
+        if _ncTeleportCounter ~= myCounter or _ncTeleportMutex then return end
+        pcall(NC_DeleteBaseplates)
+        pcall(NC_RestoreFloorCollisions)
+    end)
+
+    return result
+end
+
+-- Tween wrappers (auto-select baseplate vs simple based on TPMethod)
+
+local function TweenToMarshmallow()
+    local marshPos = LOCS[5].Pos
+    if _G.TPMethod == "Tween" then
+        -- Y exacta Kernware (sin +3 = sin golpecito)
+        local finalY = marshPos.Y
+        return NC_UndergroundTween(Vector3.new(marshPos.X, finalY, marshPos.Z))
+    end
+    -- Fallback: simple tween (for bike mode when not seated)
+    local char = GetCharacter()
+    if not char then return false end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    _G.IsCookingOrLerping = true
+    _G.IsTeleporting = true
+    ShowTeleportScreen()
+    local currentPos = hrp.Position
+    local targetDown = Vector3.new(currentPos.X, -3, currentPos.Z)
+    TweenPosition(hrp, targetDown, math.max((hrp.Position - targetDown).Magnitude / 27, 0.5))
+    if stopReq then _G.IsCookingOrLerping = false; _G.IsTeleporting = false; HideTeleportScreen(); return false end
+    task.wait(1)
+    local targetXZ = Vector3.new(marshPos.X, -3, marshPos.Z)
+    TweenPosition(hrp, targetXZ, math.max((hrp.Position - targetXZ).Magnitude / 23, 0.7))
+    if stopReq then _G.IsCookingOrLerping = false; _G.IsTeleporting = false; HideTeleportScreen(); return false end
+    local targetFinal = Vector3.new(marshPos.X, 3 + 3, marshPos.Z)
+    task.wait(1)
+    TweenPosition(hrp, targetFinal, math.max((hrp.Position - targetFinal).Magnitude / 27, 0.5))
+    task.wait(0.3)
+    _G.IsCookingOrLerping = false
+    _G.IsTeleporting = false
+    HideTeleportScreen()
+    return true
+end
+
+local function TeleportToYAndTween(aptPos)
+    local char = GetCharacter()
+    if not char then return false end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    local aptTarget = aptPos or hrp.Position
+    if _G.TPMethod == "Tween" then
+        -- Underground baseplate tween
+        return NC_UndergroundTween(Vector3.new(aptTarget.X, 3, aptTarget.Z))
+    end
+    _G.IsCookingOrLerping = true
+    _G.IsTeleporting = true
+    ShowTeleportScreen()
+    local currentPos = hrp.Position
+    local targetDown = Vector3.new(currentPos.X, -3, currentPos.Z)
+    TweenPosition(hrp, targetDown, math.max((hrp.Position - targetDown).Magnitude / 27, 0.5))
+    if stopReq then _G.IsCookingOrLerping = false; _G.IsTeleporting = false; HideTeleportScreen(); return false end
+    task.wait(0.5)
+    local targetXZ = Vector3.new(aptTarget.X, -3, aptTarget.Z)
+    TweenPosition(hrp, targetXZ, math.max((hrp.Position - targetXZ).Magnitude / 23, 0.7))
+    if stopReq then _G.IsCookingOrLerping = false; _G.IsTeleporting = false; HideTeleportScreen(); return false end
+    local distXZ = (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(aptTarget.X, 0, aptTarget.Z)).Magnitude
+    if distXZ > 8 then
+        local fixXZ = Vector3.new(aptTarget.X, -3, aptTarget.Z)
+        TweenPosition(hrp, fixXZ, math.max((hrp.Position - fixXZ).Magnitude / 23, 0.7))
+        if stopReq then _G.IsCookingOrLerping = false; _G.IsTeleporting = false; HideTeleportScreen(); return false end
+    end
+    local targetFinal = Vector3.new(aptTarget.X, 3, aptTarget.Z)
+    task.wait(3)
+    TweenPosition(hrp, targetFinal, math.max((hrp.Position - targetFinal).Magnitude / 27, 0.5))
+    _G.IsCookingOrLerping = false
+    _G.IsTeleporting = false
+    HideTeleportScreen()
+    return true
+end
+
+local function findLamont()
+    local folders = workspace:FindFirstChild("Folders")
+    if folders then
+        local npcs = folders:FindFirstChild("NPCs")
+        if npcs then return npcs:FindFirstChild("Lamont Bell") end
+    end
+    return nil
+end
+
+local RE     = game.ReplicatedStorage.RemoteEvents.ReliableRemoteEvent
+local NPC_ID = 19
+
+local function getCount(name)
+    local c = 0
+    local b = LP:FindFirstChild("Backpack")
+    if b then
+        for _, v in pairs(b:GetChildren()) do
+            if v.Name == name then c = c + 1 end
+        end
+    end
+    local char = GetCharacter()
+    if char then
+        for _, v in pairs(char:GetChildren()) do
+            if v:IsA("Tool") and v.Name == name then c = c + 1 end
+        end
+    end
+    return c
+end
+
+-- Contadores Small/Medium/Large + BagsMade/BagsSold (solo marshmallows)
+local function _ensureMarshStats()
+    local s = getgenv().Kernware_MarshStats
+    if type(s) ~= "table" then
+        s = {
+            TotalMoneyMade = 0, BagsMade = 0, BagsSold = 0,
+            SmallMade = 0, MediumMade = 0, LargeMade = 0,
+        }
+        getgenv().Kernware_MarshStats = s
+    end
+    return s
+end
+
+local function _classifyMarshName(toolName)
+    local n = string.lower(tostring(toolName or ""))
+    if not n:find("marshmallow", 1, true) then return nil end
+    if n:find("small", 1, true) then return "small" end
+    if n:find("medium", 1, true) then return "medium" end
+    if n:find("large", 1, true) or n:find("big", 1, true) then return "large" end
+    return "unknown"
+end
+
+local function _trackMarshMade(toolName)
+    local size = _classifyMarshName(toolName)
+    if not size then return end
+    local stats = _ensureMarshStats()
+    stats.BagsMade = (stats.BagsMade or 0) + 1
+    if size == "small" then
+        stats.SmallMade = (stats.SmallMade or 0) + 1
+    elseif size == "medium" then
+        stats.MediumMade = (stats.MediumMade or 0) + 1
+    elseif size == "large" then
+        stats.LargeMade = (stats.LargeMade or 0) + 1
+    end
+end
+
+local function _trackMarshSold(toolName)
+    local size = _classifyMarshName(toolName)
+    if not size then return end
+    local stats = _ensureMarshStats()
+    stats.BagsSold = (stats.BagsSold or 0) + 1
+end
+
+local function _snapshotMarshmallows()
+    local map = {}
+    local function add(container)
+        if not container then return end
+        for _, obj in pairs(container:GetChildren()) do
+            if obj:IsA("Tool") and tostring(obj.Name):find("Marshmallow") then
+                map[obj] = obj.Name
+            end
+        end
+    end
+    add(LP:FindFirstChild("Backpack"))
+    add(GetCharacter())
+    return map
+end
+
+local function _diffNewMarshmallows(beforeMap)
+    local found = {}
+    local function scan(container)
+        if not container then return end
+        for _, obj in pairs(container:GetChildren()) do
+            if obj:IsA("Tool") and tostring(obj.Name):find("Marshmallow") then
+                if not beforeMap[obj] then
+                    table.insert(found, obj.Name)
+                end
+            end
+        end
+    end
+    scan(LP:FindFirstChild("Backpack"))
+    scan(GetCharacter())
+    return found
+end
+
+local function buyIngredients(packages)
+    -- Force baseplate + noclip for Tween method when buying
+    if _G.TPMethod == "Tween" then
+        pcall(function()
+            NC_SetNoclip(true)
+            NC_SpawnBaseplate()
+            _G.KeepTweenBaseplate = true
+        end)
+        task.wait(0.3)
+    end
+    packages = packages or 1
+    if packages < 1 then packages = 1 end
+    if packages > 50 then packages = 50 end
+    local items = {
+        {index = 1, name = "Gelatin"},
+        {index = 2, name = "Sugar Block Bag"},
+        {index = 3, name = "Water"},
+    }
+    for _, item in pairs(items) do
+        if getgenv().STOP_ALL or stopReq then break end
+        if getCount(item.name) >= packages then continue end
+        local maxAttempts = packages * 4
+        local attempt = 0
+        while attempt < maxAttempts do
+            if getgenv().STOP_ALL or stopReq then break end
+            local current = getCount(item.name)
+            if current >= packages then break end
+            local v1 = buffer.create(3)
+            buffer.writeu8(v1, 0, 24)
+            buffer.writeu8(v1, 1, NPC_ID)
+            buffer.writeu8(v1, 2, item.index)
+            RE:FireServer(v1)
+            attempt = attempt + 1
+            local deadline = os.clock() + 2
+            repeat task.wait(0.05) until getCount(item.name) > current or os.clock() > deadline
+            if getCount(item.name) >= packages then break end
+            task.wait(0.1)
+        end
+        task.wait(0.2)
+    end
+    return true
+end
+
+local function equip(n)
+    local char = GetCharacter()
+    if not char then return false end
+    if char:FindFirstChildOfClass("Tool") and char:FindFirstChildOfClass("Tool").Name == n then return true end
+    local i = LP.Backpack:FindFirstChild(n)
+    if i then
+        pcall(function() char.Humanoid:EquipTool(i) end)
+        task.wait(0.3)
+        return char:FindFirstChildOfClass("Tool") and char:FindFirstChildOfClass("Tool").Name == n
+    end
+    return false
+end
+
+local function findBoardByAPT(aptName)
+    local map = workspace:FindFirstChild("Map")
+    if not map then return nil end
+    local apartments = map:FindFirstChild("Apartments")
+    if not apartments then return nil end
+    local apt = apartments:FindFirstChild(aptName)
+    if not apt then return nil end
+    local apartment = apt:FindFirstChild("Apartment")
+    if not apartment then return nil end
+    local board = apartment:FindFirstChild("Board")
+    if not board then return nil end
+    return board
+end
+
+local function findBoardAPT2() return findBoardByAPT("CompactWalkupAPT2") end
+local function findBoardAPT3() return findBoardByAPT("CompactWalkupAPT3") end
+local function findBoardAPT4() return findBoardByAPT("CompactWalkupAPT4") end
+local function findBoardAPT6() return findBoardByAPT("CompactWalkupAPT6") end
+
+local function findDoorComponentsGeneric(aptName)
+    local function scanPrompts(root)
+        local doorPrompt, lockPrompt
+        if not root then return nil, nil end
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("ProximityPrompt") then
+                local t = string.lower(tostring(d.ActionText or "") .. " " .. tostring(d.ObjectText or ""))
+                if (t:find("unlock", 1, true) or t:find("lock", 1, true)) and not lockPrompt then
+                    lockPrompt = d
+                elseif (t:find("open", 1, true) or t:find("close", 1, true)) and not doorPrompt then
+                    doorPrompt = d
+                end
+            end
+        end
+        return doorPrompt, lockPrompt
+    end
+
+    local map = workspace:FindFirstChild("Map")
+    local apartments = map and map:FindFirstChild("Apartments")
+    local apt = apartments and apartments:FindFirstChild(aptName)
+    if not apt then
+        -- fallback: buscar por nombre en workspace
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d.Name == aptName then apt = d break end
+        end
+    end
+    if not apt then return nil, nil end
+
+    local apartment = apt:FindFirstChild("Apartment") or apt
+    local doors = apartment:FindFirstChild("Doors", true) or apt:FindFirstChild("Doors", true)
+    local door = doors and doors:FindFirstChild("Door")
+
+    -- path clásico DoorAttach / LockAttach
+    if door then
+        local doorAttach = door:FindFirstChild("DoorAttach")
+        local lockAttach = door:FindFirstChild("LockAttach")
+        if doorAttach and lockAttach then
+            local dp = doorAttach:FindFirstChildWhichIsA("ProximityPrompt", true)
+            local lp = lockAttach:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if dp and lp then return dp, lp end
+        end
+        local dp, lp = scanPrompts(door)
+        if dp and lp then return dp, lp end
+    end
+
+    local dp, lp = scanPrompts(doors)
+    if dp and lp then return dp, lp end
+    dp, lp = scanPrompts(apartment)
+    if dp and lp then return dp, lp end
+    return scanPrompts(apt)
+end
+
+local function findDoorComponentsAPT2() return findDoorComponentsGeneric("CompactWalkupAPT2") end
+local function findDoorComponentsAPT3() return findDoorComponentsGeneric("CompactWalkupAPT3") end
+local function findDoorComponentsAPT4() return findDoorComponentsGeneric("CompactWalkupAPT4") end
+local function findDoorComponentsAPT6() return findDoorComponentsGeneric("CompactWalkupAPT6") end
+
+local function getAPTOwner(aptName)
+    local map = workspace:FindFirstChild("Map")
+    if not map then return nil end
+    local apartments = map:FindFirstChild("Apartments")
+    if not apartments then return nil end
+    local apt = apartments:FindFirstChild(aptName)
+    if not apt then return nil end
+    local apartment = apt:FindFirstChild("Apartment")
+    if not apartment then return nil end
+    local board = apartment:FindFirstChild("Board")
+    if board then
+        local owner = board:FindFirstChild("Owner")
+        if owner then return owner.Value end
+        local creator = board:FindFirstChild("Creator")
+        if creator then return creator.Value end
+        local purchased = board:FindFirstChild("PurchasedBy")
+        if purchased then return purchased.Value end
+    end
+    local owner = apartment:FindFirstChild("Owner")
+    if owner then return owner.Value end
+    local creator = apartment:FindFirstChild("Creator")
+    if creator then return creator.Value end
+    local purchased = apartment:FindFirstChild("PurchasedBy")
+    if purchased then return purchased.Value end
+    return nil
+end
+
+local function isAPTBoughtByUs(aptName)
+    local owner = getAPTOwner(aptName)
+    if owner then
+        if owner == LP.Name or owner == LP.UserId then return true else return false end
+    end
+    return false
+end
+
+local function isAPTFree(aptName)
+    local board
+    if aptName == "CompactWalkupAPT2"      then board = findBoardAPT2()
+    elseif aptName == "CompactWalkupAPT3"  then board = findBoardAPT3()
+    elseif aptName == "CompactWalkupAPT4"  then board = findBoardAPT4()
+    elseif aptName == "CompactWalkupAPT6"  then board = findBoardAPT6() end
+    if not board then return false end
+    local prompt = board:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if prompt and prompt.Enabled then return true end
+    return false
+end
+
+local function isAPTBought(board)
+    if not board then return true end
+    local apartment = board.Parent
+    if apartment then
+        local owner = apartment:FindFirstChild("Owner")
+        if owner and owner.Value ~= nil then return true end
+        local creator = apartment:FindFirstChild("Creator")
+        if creator and creator.Value ~= nil then return true end
+        local purchased = apartment:FindFirstChild("PurchasedBy")
+        if purchased and purchased.Value ~= nil then return true end
+    end
+    local prompt = board:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if prompt and prompt.Enabled then return false end
+    return true
+end
+
+local function firePrompt(p)
+    if p then
+        p.HoldDuration = 0
+        p.RequiresLineOfSight = false
+        p.MaxActivationDistance = 999
+        fireproximityprompt(p)
+        return true
+    end
+    return false
+end
+
+local function _promptText(p)
+    if not p then return "" end
+    local t = ""
+    pcall(function()
+        t = string.lower(tostring(p.ActionText or "") .. " " .. tostring(p.ObjectText or ""))
+    end)
+    return t
+end
+
+local function _prepPrompt(p)
+    if not p then return end
+    pcall(function()
+        p.Enabled = true
+        p.HoldDuration = 0
+        p.RequiresLineOfSight = false
+        p.MaxActivationDistance = 80
+    end)
+end
+
+local function _fireDoor(p)
+    if not p then return end
+    _prepPrompt(p)
+    pcall(function()
+        if fireproximityprompt then fireproximityprompt(p) end
+    end)
+end
+
+-- Cierra si está abierta, luego lockea. Locked = ActionText contiene "unlock"
+local function _lockDoorGeneric(doorPrompt, lockPrompt)
+    if not doorPrompt and not lockPrompt then return false end
+    _prepPrompt(doorPrompt)
+    _prepPrompt(lockPrompt)
+
+    local function isLocked()
+        local t = _promptText(lockPrompt)
+        return t:find("unlock", 1, true) ~= nil
+    end
+
+    local function isOpen()
+        local t = _promptText(doorPrompt)
+        if t:find("close", 1, true) then return true end
+        if t:find("open", 1, true) and not t:find("close", 1, true) then return false end
+        return false
+    end
+
+    if isLocked() then
+        task.wait(0.4)
+        return true
+    end
+
+    -- 1) Cerrar puerta si está abierta
+    for attempt = 1, 8 do
+        if not isOpen() then break end
+        _fireDoor(doorPrompt)
+        task.wait(0.12)
+        _fireDoor(doorPrompt)
+        task.wait(1.2)
+        if not isOpen() then break end
+    end
+
+    -- 2) Lockear
+    for attempt = 1, 8 do
+        if isLocked() then
+            task.wait(0.4)
+            return true
+        end
+        -- si se abrió de nuevo, cerrar
+        if isOpen() then
+            _fireDoor(doorPrompt)
+            task.wait(1.0)
+        end
+        _fireDoor(lockPrompt)
+        task.wait(0.12)
+        _fireDoor(lockPrompt)
+        task.wait(1.0)
+        if isLocked() then
+            task.wait(0.4)
+            return true
+        end
+    end
+
+    return isLocked()
+end
+
+local function lockDoorAPT2()
+    local dp, lp = findDoorComponentsAPT2()
+    return _lockDoorGeneric(dp, lp)
+end
+local function lockDoorAPT3()
+    local dp, lp = findDoorComponentsAPT3()
+    return _lockDoorGeneric(dp, lp)
+end
+local function lockDoorAPT4()
+    local dp, lp = findDoorComponentsAPT4()
+    return _lockDoorGeneric(dp, lp)
+end
+local function lockDoorAPT6()
+    local dp, lp = findDoorComponentsAPT6()
+    return _lockDoorGeneric(dp, lp)
+end
+
+local function buyAPT(board)
+    if not board then return false end
+    if isAPTBought(board) then return true end
+    local prompt = board:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if not prompt then
+        for _, child in pairs(board:GetDescendants()) do
+            if child:IsA("ProximityPrompt") then prompt = child; break end
+        end
+    end
+    if not prompt then return false end
+    prompt.HoldDuration = 0
+    prompt.RequiresLineOfSight = false
+    prompt.MaxActivationDistance = 999
+    local bought = false
+    local attempts = 0
+    local maxAttempts = 30
+    repeat
+        attempts = attempts + 1
+        if attempts > maxAttempts then break end
+        for i = 1, 5 do fireproximityprompt(prompt); task.wait(0.1) end
+        task.wait(2)
+        if isAPTBought(board) then bought = true end
+    until bought == true or stopReq
+    return bought
+end
+
+local function buyAPT2() return buyAPT(findBoardAPT2()) end
+local function buyAPT3() return buyAPT(findBoardAPT3()) end
+local function buyAPT4() return buyAPT(findBoardAPT4()) end
+local function buyAPT6() return buyAPT(findBoardAPT6()) end
+
+local function deleteAPT2Interior()
+    local map = workspace:FindFirstChild("Map")
+    if not map then return 0 end
+    local apartments = map:FindFirstChild("Apartments")
+    if not apartments then return 0 end
+    local apt2 = apartments:FindFirstChild("CompactWalkupAPT2")
+    if not apt2 then return 0 end
+    local apartment = apt2:FindFirstChild("Apartment")
+    if not apartment then return 0 end
+    local interior = apartment:FindFirstChild("Interior")
+    if not interior then return 0 end
+    local children = interior:GetChildren()
+    if #children >= 16 and children[16] and children[16].Parent then
+        pcall(function() children[16]:Destroy() end)
+        return 1
+    end
+    return 0
+end
+
+local function RemoveSpecificObjects(useAPT4, useAPT3)
+    if _ObjectsCleaned then return end
+    local map = workspace:FindFirstChild("Map")
+    if not map then return end
+    local apartments = map:FindFirstChild("Apartments")
+    if not apartments then return end
+    if useAPT3 then
+        local apt3 = apartments:FindFirstChild("CompactWalkupAPT3")
+        if apt3 then
+            local apartment = apt3:FindFirstChild("Apartment")
+            if apartment then
+                local interior = apartment:FindFirstChild("Interior")
+                if interior then
+                    local children = interior:GetChildren()
+                    if #children >= 12 then
+                        local obj = children[11]
+                        if obj and obj.Parent then pcall(function() obj:Destroy() end) end
+                    end
+                end
+                local apt4 = apartments:FindFirstChild("CompactWalkupAPT4")
+                if apt4 then
+                    local apt4Apartment = apt4:FindFirstChild("Apartment")
+                    if apt4Apartment then
+                        local collision = apt4Apartment:FindFirstChild("Collision")
+                        if collision then
+                            local col = collision:FindFirstChild("Collision")
+                            if col and col.Parent then pcall(function() col:Destroy() end) end
+                        end
+                    end
+                end
+                local exterior = apartment:FindFirstChild("Exterior")
+                if exterior then
+                    local housed = exterior:FindFirstChild("housed.0052")
+                    if housed and housed.Parent then pcall(function() housed:Destroy() end) end
+                end
+            end
+        end
+    elseif useAPT4 then
+        local apt4 = apartments:FindFirstChild("CompactWalkupAPT4")
+        if apt4 then
+            local apartment = apt4:FindFirstChild("Apartment")
+            if apartment then
+                local interior = apartment:FindFirstChild("Interior")
+                if interior then
+                    local children = interior:GetChildren()
+                    if #children >= 23 then
+                        local obj = children[22]
+                        if obj and obj.Parent then pcall(function() obj:Destroy() end) end
+                    end
+                end
+                local collision = apartment:FindFirstChild("Collision")
+                if collision then
+                    local col = collision:FindFirstChild("Collision")
+                    if col and col.Parent then pcall(function() col:Destroy() end) end
+                end
+                local exterior = apartment:FindFirstChild("Exterior")
+                if exterior then
+                    local housed = exterior:FindFirstChild("housed.0052")
+                    if housed and housed.Parent then pcall(function() housed:Destroy() end) end
+                end
+            end
+        end
+    elseif _G.SelectedAPT == "APT6" then
+        local apt6 = apartments:FindFirstChild("CompactWalkupAPT6")
+        if apt6 then
+            local apartment = apt6:FindFirstChild("Apartment")
+            if apartment then
+                local interior = apartment:FindFirstChild("Interior")
+                if interior then
+                    local floor = interior:FindFirstChild("Floor")
+                    if floor and floor.Parent then pcall(function() floor:Destroy() end) end
+                end
+                local apt5 = apartments:FindFirstChild("CompactWalkupAPT5")
+                if apt5 then
+                    local apt5Apartment = apt5:FindFirstChild("Apartment")
+                    if apt5Apartment then
+                        local collision = apt5Apartment:FindFirstChild("Collision")
+                        if collision then
+                            local col = collision:FindFirstChild("Collision")
+                            if col and col.Parent then pcall(function() col:Destroy() end) end
+                        end
+                    end
+                end
+                local exterior = apartment:FindFirstChild("Exterior")
+                if exterior then
+                    local housed = exterior:FindFirstChild("housed.0052")
+                    if housed and housed.Parent then pcall(function() housed:Destroy() end) end
+                end
+            end
+        end
+    else
+        local apt2 = apartments:FindFirstChild("CompactWalkupAPT2")
+        if apt2 then
+            local apartment = apt2:FindFirstChild("Apartment")
+            if apartment then
+                _ = deleteAPT2Interior()
+                local collision = apartment:FindFirstChild("Collision")
+                if collision then
+                    local col1 = collision:FindFirstChild("Collision1")
+                    if col1 and col1.Parent then pcall(function() col1:Destroy() end) end
+                end
+                local exterior = apartment:FindFirstChild("Exterior")
+                if exterior then
+                    local housed = exterior:FindFirstChild("housed.0052")
+                    if housed and housed.Parent then pcall(function() housed:Destroy() end) end
+                end
+            end
+        end
+        local apt4 = apartments:FindFirstChild("CompactWalkupAPT4")
+        if apt4 then
+            local apartment = apt4:FindFirstChild("Apartment")
+            if apartment then
+                local collision = apartment:FindFirstChild("Collision")
+                if collision then
+                    local col1 = collision:FindFirstChild("Collision1")
+                    if col1 and col1.Parent then pcall(function() col1:Destroy() end) end
+                end
+            end
+        end
+    end
+    _ObjectsCleaned = true
+end
+
+local function equipTool(item)
+    if item then
+        local h = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+        if h then h:EquipTool(item); return true end
+    end
+    return false
+end
+
+local function unequipTools()
+    local h = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+    if h then h:UnequipTools(); return true end
+    return false
+end
+
+local function checkInv(name)
+    local bp = LP:FindFirstChild("Backpack")
+    if not bp then return 0 end
+    local count = 0
+    for _, obj in pairs(bp:GetChildren()) do
+        if obj.Name == name then count = count + 1 end
+    end
+    return count
+end
+
+local function findStove()
+    local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    local nearest = nil
+    local minDist = math.huge
+    for _, obj in pairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and obj.Name == "Cooking Pot" then
+            local dist = (obj.Position - hrp.Position).Magnitude
+            if dist < minDist then minDist = dist; nearest = obj end
+        end
+    end
+    return nearest
+end
+
+local function cookOneBatch()
+    _G.IsCookingOrLerping = true
+    _G.IsBatchActive      = true
+    local stove = findStove()
+    if not stove then _G.IsCookingOrLerping = false return false end
+    local prompt = stove:FindFirstChild("Attachment")
+    if prompt then prompt = prompt:FindFirstChildWhichIsA("ProximityPrompt") end
+    if not prompt then
+        for _, child in pairs(stove:GetDescendants()) do
+            if child:IsA("ProximityPrompt") then prompt = child; break end
+        end
+    end
+    if not prompt then _G.IsCookingOrLerping = false return false end
+    local char = GetCharacter()
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then _G.IsCookingOrLerping = false return false end
+    prompt.HoldDuration = 0
+    prompt.RequiresLineOfSight = false
+    prompt.MaxActivationDistance = 999
+    -- No TeleportToY during cook — stay exactly where we are (Nexium)
+    if checkInv("Water") == 0 then _G.IsCookingOrLerping = false return false end
+    local w = LP.Backpack:FindFirstChild("Water")
+    if w then
+        equipTool(w)
+        task.wait(0.3)
+        for i = 1, 5 do fireproximityprompt(prompt); task.wait(0.1) end
+        task.wait(1)
+        unequipTools()
+        for i = 1, 20 do
+            if stopReq then _G.IsCookingOrLerping = false return false end
+            task.wait(1)
+        end
+    end
+    if stopReq then _G.IsCookingOrLerping = false return false end
+    if checkInv("Sugar Block Bag") == 0 then _G.IsCookingOrLerping = false return false end
+    local s = LP.Backpack:FindFirstChild("Sugar Block Bag")
+    if s then
+        equipTool(s)
+        task.wait(0.3)
+        for i = 1, 5 do fireproximityprompt(prompt); task.wait(0.1) end
+        task.wait(1)
+        unequipTools()
+    end
+    if stopReq then _G.IsCookingOrLerping = false return false end
+    task.wait(0.2)
+    if checkInv("Gelatin") == 0 then _G.IsCookingOrLerping = false return false end
+    local g = LP.Backpack:FindFirstChild("Gelatin")
+    if g then
+        equipTool(g)
+        task.wait(0.3)
+        for i = 1, 5 do fireproximityprompt(prompt); task.wait(0.1) end
+        task.wait(1)
+        unequipTools()
+    end
+    if stopReq then _G.IsCookingOrLerping = false return false end
+    for i = 1, 45 do
+        if stopReq then _G.IsCookingOrLerping = false return false end
+        task.wait(1)
+    end
+    local bag = nil
+    for _ = 1, 15 do
+        if stopReq then _G.IsCookingOrLerping = false return false end
+        bag = LP.Backpack:FindFirstChild("Empty Bag")
+        if not bag and LP.Character then bag = LP.Character:FindFirstChild("Empty Bag") end
+        if bag then break end
+        task.wait(0.3)
+    end
+    if not bag then _G.IsCookingOrLerping = false return false end
+    -- Snapshot antes de empaquetar para detectar el marshmallow nuevo
+    local beforeMarsh = _snapshotMarshmallows()
+    equipTool(bag)
+    task.wait(0.3)
+    for i = 1, 5 do fireproximityprompt(prompt); task.wait(0.1) end
+    task.wait(1)
+    unequipTools()
+    task.wait(1)
+    -- Contar nuevo marshmallow (Small/Medium/Large)
+    local newOnes = _diffNewMarshmallows(beforeMarsh)
+    if #newOnes == 0 then
+        -- fallback: reintentar un poco por delay del server
+        for _ = 1, 10 do
+            task.wait(0.2)
+            newOnes = _diffNewMarshmallows(beforeMarsh)
+            if #newOnes > 0 then break end
+        end
+    end
+    for _, name in ipairs(newOnes) do
+        _trackMarshMade(name)
+    end
+    _G.IsCookingOrLerping = false
+    return true
+end
+
+local totalCooked = 0
+
+local function stepAutoCook()
+    stopReq     = false
+    totalCooked = 0
+    while not stopReq and not getgenv().STOP_ALL do
+        if checkInv("Water") == 0 or checkInv("Sugar Block Bag") == 0 or checkInv("Gelatin") == 0 then break end
+        local success = cookOneBatch()
+        if not success then break end
+        totalCooked   = totalCooked + 1
+        _G.TotalMS    = _G.TotalMS + 1
+        if stopReq then break end
+        task.wait(0.5)
+    end
+end
+
+local function stepSell()
+    -- Frenar moto al llegar a vender (evita que se eche para atrás)
+    pcall(function()
+        local c = LP.Character
+        local h = c and c:FindFirstChildOfClass("Humanoid")
+        local seat = h and h.SeatPart
+        local veh = seat and seat.Parent
+        if veh then
+            for _, part in pairs(veh:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    part.AssemblyLinearVelocity  = Vector3.zero
+                    part.AssemblyAngularVelocity = Vector3.zero
+                end
+            end
+            local root = veh.PrimaryPart or seat
+            if root then
+                root.AssemblyLinearVelocity  = Vector3.zero
+                root.AssemblyAngularVelocity = Vector3.zero
+            end
+        end
+        local hrp = c and c:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            hrp.AssemblyLinearVelocity  = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end
+    end)
+    local lamont
+    for _ = 1, 10 do
+        lamont = findLamont()
+        if lamont then break end
+        task.wait(0.15)
+    end
+    if not lamont then return false end
+    local upper = lamont:FindFirstChild("UpperTorso")
+    if not upper then return false end
+    local prompt = upper:FindFirstChildWhichIsA("ProximityPrompt")
+    if not prompt then return false end
+    prompt.MaxActivationDistance = 999
+    prompt.HoldDuration = 0
+    prompt.RequiresLineOfSight = false
+    local sold = 0
+    while true do
+        if stopReq or getgenv().STOP_ALL then break end
+        local marsh = nil
+        for _, obj in pairs(LP.Backpack:GetChildren()) do
+            if tostring(obj.Name):find("Marshmallow") then marsh = obj; break end
+        end
+        if not marsh then break end
+        local marshName = marsh.Name
+        equipTool(marsh)
+        local equipped = false
+        local deadline = os.clock() + 2
+        repeat
+            task.wait(0.05)
+            local char = GetCharacter()
+            if char then
+                local held = char:FindFirstChildOfClass("Tool")
+                if held and held.Name:find("Marshmallow") then equipped = true end
+            end
+        until equipped or os.clock() > deadline
+        if not equipped then unequipTools(); task.wait(0.3); continue end
+        fireproximityprompt(prompt)
+        task.wait(0.5)
+        local sellConfirmed = false
+        local sellDeadline  = os.clock() + 2
+        repeat
+            task.wait(0.05)
+            local char = GetCharacter()
+            if char then
+                local held = char:FindFirstChildOfClass("Tool")
+                if not held or not held.Name:find("Marshmallow") then sellConfirmed = true end
+            end
+        until sellConfirmed or os.clock() > sellDeadline
+        unequipTools()
+        if sellConfirmed then
+            sold          = sold + 1
+            _G.TotalSold  = (_G.TotalSold or 0) + 1
+            _trackMarshSold(marshName)
+        end
+        task.wait(0.2)
+    end
+    return sold > 0
+end
+
+local function fireIndex(index)
+    local v1 = buffer.create(3)
+    buffer.writeu8(v1, 0, 24)
+    buffer.writeu8(v1, 1, 21)
+    buffer.writeu8(v1, 2, index)
+    RE:FireServer(v1)
+end
+
+local function fireIndexSampeDapet(index, itemName)
+    if getCount(itemName) >= 1 then return true end
+    local maxAttempts = 30
+    local attempt = 0
+    while attempt < maxAttempts do
+        attempt = attempt + 1
+        local v1 = buffer.create(3)
+        buffer.writeu8(v1, 0, 24)
+        buffer.writeu8(v1, 1, 21)
+        buffer.writeu8(v1, 2, index)
+        RE:FireServer(v1)
+        local deadline = os.clock() + 2
+        repeat task.wait(0.05) until getCount(itemName) >= 1 or os.clock() > deadline
+        if getCount(itemName) >= 1 then return true end
+        task.wait(0.1)
+    end
+    return false
+end
+
+local function turunKeY(targetY)
+    local char = LP.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    local pos = hrp.Position
+    hrp.CFrame = CFrame.new(pos.X, targetY, pos.Z)
+    hrp.AssemblyLinearVelocity  = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+    task.wait(0.5)
+    return true
+end
+
+local function lerpXYZ(targetPos, speed, step, forceY)
+    local char = LP.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    local target = targetPos
+    if forceY then target = Vector3.new(targetPos.X, forceY, targetPos.Z) end
+    if forceY then
+        local pos = hrp.Position
+        hrp.CFrame = CFrame.new(pos.X, forceY, pos.Z)
+        hrp.AssemblyLinearVelocity  = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        task.wait(0.1)
+    end
+    local maxTime  = os.clock() + 60
+    local threshold = 8
+    while os.clock() < maxTime do
+        local curPos = hrp.Position
+        if forceY then curPos = Vector3.new(curPos.X, forceY, curPos.Z) end
+        local diff = target - curPos
+        local dist = diff.Magnitude
+        if dist < 3 then return true end
+        local move   = diff.Unit * math.min(speed * step, dist)
+        local newPos = curPos + move
+        if forceY then newPos = Vector3.new(newPos.X, forceY, newPos.Z) end
+        hrp.CFrame = CFrame.new(newPos)
+        hrp.AssemblyLinearVelocity  = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        task.wait(step)
+        local checkPos = hrp.Position
+        if forceY then checkPos = Vector3.new(checkPos.X, forceY, checkPos.Z) end
+        local selisih = (newPos - checkPos).Magnitude
+        if selisih > threshold then
+            pcall(function() hrp:SetNetworkOwner(nil) end)
+            task.wait(1)
+            local freezeDeadline = os.clock() + 4
+            while os.clock() < freezeDeadline do
+                local pinPos = hrp.Position
+                if forceY then pinPos = Vector3.new(pinPos.X, forceY, pinPos.Z) end
+                hrp.CFrame = CFrame.new(pinPos)
+                hrp.AssemblyLinearVelocity  = Vector3.zero
+                hrp.AssemblyAngularVelocity = Vector3.zero
+                task.wait(0.05)
+                local afterPos = hrp.Position
+                if forceY then afterPos = Vector3.new(afterPos.X, forceY, afterPos.Z) end
+                if hrp.AssemblyLinearVelocity.Magnitude < 0.5 and (pinPos - afterPos).Magnitude < 1.5 then break end
+            end
+            pcall(function() hrp:SetNetworkOwner(LP) end)
+            task.wait(0.1)
+        end
+    end
+    return false
+end
+
+local function naik5Y(speed)
+    local char = LP.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    local startY   = hrp.Position.Y
+    local duration = 5 / speed
+    local elapsed  = 0
+    local conn
+    conn = game:GetService("RunService").Heartbeat:Connect(function(dt)
+        if not hrp or not hrp.Parent then return end
+        if elapsed >= duration then return end
+        elapsed = elapsed + dt
+        local alpha = math.min(elapsed / duration, 1)
+        local newY  = startY + (5 * alpha)
+        hrp.CFrame = CFrame.new(hrp.Position.X, newY, hrp.Position.Z)
+        hrp.AssemblyLinearVelocity  = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+    end)
+    task.wait(duration + 0.1)
+    conn:Disconnect()
+    return true
+end
+
+local function fireProximityPromptPotato(prompt, label)
+    if not prompt then return false end
+    naik5Y(30)
+    local charFP = LP.Character
+    local hrpFP  = charFP and charFP:FindFirstChild("HumanoidRootPart")
+    local wallFP = nil
+    if hrpFP then
+        local oldWallFP = workspace:FindFirstChild("TP_Wall_FirePrompt")
+        if oldWallFP then pcall(function() oldWallFP:Destroy() end) end
+        wallFP = Instance.new("Part")
+        wallFP.Name = "TP_Wall_FirePrompt"
+        wallFP.Size = Vector3.new(2048, 5, 2048)
+        wallFP.Position = Vector3.new(hrpFP.Position.X, -10, hrpFP.Position.Z)
+        wallFP.Anchored    = true
+        wallFP.CanCollide  = true
+        wallFP.Transparency = 0.3
+        wallFP.Color       = Color3.fromRGB(255, 255, 255)
+        wallFP.Material    = Enum.Material.Neon
+        wallFP.Parent      = workspace
+        local glowFP = Instance.new("PointLight")
+        glowFP.Color = Color3.fromRGB(255, 255, 255)
+        glowFP.Brightness = 2
+        glowFP.Range = 30
+        glowFP.Parent = wallFP
+    end
+    prompt.HoldDuration = 0
+    prompt.RequiresLineOfSight = false
+    prompt.MaxActivationDistance = 999
+    fireproximityprompt(prompt)
+    if charFP and hrpFP then pcall(function()
+        charFP:PivotTo(CFrame.new(hrpFP.Position.X, -5, hrpFP.Position.Z))
+        hrpFP.CFrame = CFrame.new(hrpFP.Position.X, -5, hrpFP.Position.Z)
+        hrpFP.AssemblyLinearVelocity  = Vector3.zero
+        hrpFP.AssemblyAngularVelocity = Vector3.zero
+    end) end
+    task.wait(0.3)
+    if wallFP and wallFP.Parent then pcall(function() wallFP:Destroy() end) end
+    return true
+end
+
+local function equipTool2(toolName)
+    local char    = LP.Character
+    local backpack = LP:FindFirstChild("Backpack")
+    local tool = backpack and backpack:FindFirstChild(toolName)
+    if not tool and char then tool = char:FindFirstChild(toolName) end
+    if not tool then return false end
+    local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+    if humanoid then humanoid:EquipTool(tool) else return false end
+    task.wait(0.5)
+    return true
+end
+
+local function cariCuttingBoardTerdekat()
+    local char = LP.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil, nil end
+    local myPos = hrp.Position
+    local cuttingBoards = workspace.Map.Locations["The Laboratory"]:FindFirstChild("Cutting Boards")
+    if not cuttingBoards then return nil, nil end
+    local terdekat, terdekatPos = nil, nil
+    local minDist = math.huge
+    for _, cb in ipairs(cuttingBoards:GetChildren()) do
+        local prompt = nil
+        local model  = cb:FindFirstChild("Model")
+        if model then
+            local union = model:FindFirstChild("Union")
+            if union then
+                local att = union:FindFirstChild("Attachment")
+                if att then prompt = att:FindFirstChild("ProximityPrompt") end
+            end
+        end
+        if not prompt then prompt = cb:FindFirstChild("ProximityPrompt", true) end
+        if prompt and prompt.Enabled then
+            local pos = nil
+            if cb:IsA("BasePart") then pos = cb.Position
+            elseif cb:IsA("Model") and cb.PrimaryPart then pos = cb.PrimaryPart.Position
+            else
+                local bp = cb:FindFirstChildWhichIsA("BasePart", true)
+                if bp then pos = bp.Position end
+            end
+            if pos then
+                local dist = (pos - myPos).Magnitude
+                if dist < minDist then minDist = dist; terdekat = prompt; terdekatPos = pos end
+            end
+        end
+    end
+    return terdekat, terdekatPos
+end
+
+local function cariBowlAktif()
+    local char = LP.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil, nil end
+    local myPos = hrp.Position
+    local bowls = workspace.Map.Locations["The Laboratory"]:FindFirstChild("Bowls")
+    if not bowls then return nil, nil end
+    local terdekat, terdekatPos = nil, nil
+    local minDist = math.huge
+    for _, bowl in ipairs(bowls:GetChildren()) do
+        local prompt = bowl:FindFirstChild("ProximityPrompt") or bowl:FindFirstChild("ProximityPrompt", true)
+        if prompt and prompt.Enabled then
+            local pos = nil
+            if bowl:IsA("BasePart") then pos = bowl.Position
+            elseif bowl:IsA("Model") and bowl.PrimaryPart then pos = bowl.PrimaryPart.Position
+            else
+                local bp = bowl:FindFirstChildWhichIsA("BasePart", true)
+                if bp then pos = bp.Position end
+            end
+            if pos then
+                local dist = (pos - myPos).Magnitude
+                if dist < minDist then minDist = dist; terdekat = prompt; terdekatPos = pos end
+            end
+        end
+    end
+    return terdekat, terdekatPos
+end
+
+local function cariPotBelumAktif()
+    local char  = LP.Character
+    local hrp   = char and char:FindFirstChild("HumanoidRootPart")
+    local myPos = hrp and hrp.Position
+    local pots  = workspace.Map.Locations["The Laboratory"].Pots
+    local candidates = {}
+    for _, pot in ipairs(pots:GetChildren()) do
+        local prompt = pot:FindFirstChild("ProximityPrompt")
+        local pos = nil
+        if pot:IsA("BasePart") then pos = pot.Position
+        elseif pot:IsA("Model") and pot.PrimaryPart then pos = pot.PrimaryPart.Position
+        else
+            local bp = pot:FindFirstChildWhichIsA("BasePart", true)
+            if bp then pos = bp.Position end
+        end
+        if not prompt or not pos then continue end
+        local timerVal = 0
+        for name, val in pairs(pot:GetAttributes()) do
+            local n = name:lower()
+            if n:find("timer") then
+                if type(val) == "number" then timerVal = math.max(timerVal, val)
+                elseif val == true then timerVal = math.max(timerVal, 1) end
+            end
+        end
+        for _, v in ipairs(pot:GetDescendants()) do
+            if v:IsA("NumberValue") then
+                local n = v.Name:lower()
+                if n:find("timer") then timerVal = math.max(timerVal, v.Value) end
+            elseif v:IsA("BoolValue") then
+                local n = v.Name:lower()
+                if n:find("timer") and v.Value == true then timerVal = math.max(timerVal, 1) end
+            end
+        end
+        if timerVal ~= 0 then continue end
+        if not prompt.Enabled then continue end
+        if _G.BlacklistedPots and _G.BlacklistedPots[prompt] then continue end
+        local dist = myPos and (pos - myPos).Magnitude or math.huge
+        table.insert(candidates, {prompt = prompt, pos = pos, dist = dist})
+    end
+    if #candidates == 0 then return nil, nil end
+    table.sort(candidates, function(a, b) return a.dist < b.dist end)
+    return candidates[1].prompt, candidates[1].pos
+end
+
+local function cariCornerSitterSit()
+    local char  = LP.Character
+    local hrp   = char and char:FindFirstChild("HumanoidRootPart")
+    local myPos = hrp and hrp.Position
+    local listSitting = {}
+    local listAny     = {}
+    local places = {
+        workspace.Folders:FindFirstChild("CornerSitters"),
+        game:GetService("ReplicatedStorage"):FindFirstChild("Workspace") and
+            game.ReplicatedStorage.Workspace:FindFirstChild("Homeless"),
+    }
+    for _, folder in ipairs(places) do
+        if folder then
+            for _, sitter in ipairs(folder:GetDescendants()) do
+                local pos = nil
+                if sitter:IsA("BasePart") then pos = sitter.Position
+                elseif sitter:IsA("Model") and sitter.PrimaryPart then pos = sitter.PrimaryPart.Position
+                else
+                    local bp = sitter:FindFirstChildWhichIsA("BasePart", true)
+                    if bp then pos = bp.Position end
+                end
+                local upperTorso = sitter:FindFirstChild("UpperTorso")
+                local prompt = upperTorso and upperTorso:FindFirstChild("ProximityPrompt")
+                if not prompt then prompt = sitter:FindFirstChild("ProximityPrompt", true) end
+                if prompt and pos then
+                    if _G.BlacklistedSitters then
+                        if _G.BlacklistedSitters[sitter] then continue end
+                        if _G.BlacklistedSitters[prompt] then continue end
+                        if _G.BlacklistedSitters["name:" .. tostring(sitter.Name)] then continue end
+                    end
+                    local dist  = myPos and (pos - myPos).Magnitude or math.huge
+                    local entry = {sitter = sitter, name = sitter.Name, pos = pos, prompt = prompt, dist = dist}
+                    table.insert(listAny, entry)
+                    if sitter:GetAttribute("AnimationState") == "Sitting" then
+                        table.insert(listSitting, entry)
+                    end
+                end
+            end
+        end
+    end
+    local pool = (#listSitting > 0) and listSitting or listAny
+    if #pool == 0 then return nil, nil, nil end
+    local terdekat = pool[1]
+    for _, item in ipairs(pool) do
+        if item.dist < terdekat.dist then terdekat = item end
+    end
+    return terdekat.prompt, terdekat.pos, terdekat.sitter
+end
+
+local function buildMotorStepper(wallName)
+    local wallPart = nil
+
+    local function createW(x, z)
+        if wallPart and wallPart.Parent then wallPart:Destroy(); wallPart = nil end
+        local w = Instance.new("Part")
+        w.Name        = wallName
+        w.Size        = Vector3.new(2048, 5, 2048)
+        w.Position    = Vector3.new(x, -10, z)
+        w.Anchored    = true
+        w.CanCollide  = true
+        w.Transparency = 1
+        w.Color       = Color3.fromRGB(0, 0, 0)
+        w.Material    = Enum.Material.SmoothPlastic
+        w.Parent      = workspace
+        wallPart = w
+        return w
+    end
+
+    local function destroyW()
+        if wallPart and wallPart.Parent then wallPart:Destroy(); wallPart = nil end
+    end
+
+    local function getVM()
+        local c = LP.Character
+        if not c then return nil, nil end
+        local h = c:FindFirstChildOfClass("Humanoid")
+        if not h then return nil, nil end
+        local s = h.SeatPart
+        if not s then return nil, nil end
+        return s, s.Parent
+    end
+
+    local function stepped(target, speed)
+        speed = speed or 450
+        local s, v = getVM()
+        if not s then return false end
+        local startPos = v:GetPivot().Position
+        local total    = (startPos - target).Magnitude
+        if total < 3 then return true end
+        local stepTime = 0.01
+        local perStep  = speed * stepTime
+        local steps    = math.ceil(total / perStep)
+        pcall(function() (v.PrimaryPart or s):SetNetworkOwner(LP) end)
+        task.wait(0.05)
+        local lastPos    = startPos
+        local stuckCount = 0
+        local detachCount = 0
+        for i = 1, steps do
+            if stepGuard() then
+                local s2g, v2g = getVM()
+                if s2g and v2g then
+                    startPos = v2g:GetPivot().Position
+                    lastPos  = startPos
+                    total    = (startPos - target).Magnitude
+                    steps    = math.max(1, math.ceil(total / perStep))
+                    i = 0
+                end
+            end
+            local s2, v2 = getVM()
+            if not s2 or not v2 then
+                detachCount = detachCount + 1
+                if detachCount <= 3 then RecoverMotor(); task.wait(0.3); s2, v2 = getVM() end
+                if not s2 or not v2 then restoreNoclip(); return false end
+            end
+            local a = math.min(i / steps, 1)
+            local p = startPos:Lerp(target, a)
+            pcall(function()
+                v2:PivotTo(CFrame.new(p))
+                local _c = LP.Character
+                local _h = _c and _c:FindFirstChildOfClass("Humanoid")
+                if _h and not _h.SeatPart then
+                    local _ds = v2:FindFirstChild("DriveSeat") or v2:FindFirstChildWhichIsA("Seat")
+                    if _ds then pcall(function() _ds:Sit(_h) end) end
+                end
+            end)
+            if wallPart and wallPart.Parent then
+                pcall(function() wallPart.Position = Vector3.new(p.X, -10, p.Z) end)
+            end
+            noclipAroundMotor(v2.PrimaryPart or s2, 10)
+            task.wait(stepTime)
+            task.wait()
+            local s3, v3 = getVM()
+            if s3 and v3 then
+                local curPos = v3:GetPivot().Position
+                if (curPos - lastPos).Magnitude < 0.5 then
+                    stuckCount = stuckCount + 1
+                    if stuckCount >= 5 then RecoverMotor(); stuckCount = 0; task.wait(0.3) end
+                else stuckCount = 0 end
+                lastPos = curPos
+            end
+        end
+        restoreNoclip()
+        return true
+    end
+
+    local function moveTo(targetXZ, upY)
+        upY = upY or 7
+        _G.IsTeleporting = true
+        ShowTeleportScreen()
+        local s, v = getVM()
+        if not s or not v then _G.IsTeleporting = false; HideTeleportScreen(); return false end
+        local startPos = v:GetPivot().Position
+        createW(startPos.X, startPos.Z)
+        task.wait(0.3)
+        local sD, vD = getVM()
+        if sD and vD then
+            local primaryD = vD.PrimaryPart or sD
+            local oldCF    = primaryD.CFrame
+            local offsets  = {}
+            for _, part in pairs(vD:GetDescendants()) do
+                if part:IsA("BasePart") then offsets[part] = oldCF:ToObjectSpace(part.CFrame) end
+            end
+            local newCF = CFrame.new(startPos.X, -5, startPos.Z) * CFrame.Angles(0, select(2, oldCF:ToOrientation()), 0)
+            primaryD.CFrame = newCF
+            for part, off in pairs(offsets) do
+                if part ~= primaryD then pcall(function() part.CFrame = newCF * off end) end
+            end
+            local hrpSync = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+            if hrpSync then pcall(function()
+                hrpSync.CFrame = newCF
+                hrpSync.AssemblyLinearVelocity  = Vector3.zero
+                hrpSync.AssemblyAngularVelocity = Vector3.zero
+            end) end
+        end
+        task.wait(0.1)
+
+        local sCheck, vCheck = getVM()
+        if not sCheck or not vCheck then
+            local _c = LP.Character
+            local _h = _c and _c:FindFirstChildOfClass("Humanoid")
+            local _v = vD or v
+            if _h and _v then
+                local _ds = _v:FindFirstChild("DriveSeat") or _v:FindFirstChildWhichIsA("Seat")
+                if _ds then
+                    pcall(function() _ds:Sit(_h) end)
+                    task.wait(0.5)
+                end
+            end
+            local sRetry, vRetry = getVM()
+            if not sRetry then
+                RecoverMotor()
+                task.wait(0.5)
+            end
+        end
+
+        stepped(Vector3.new(targetXZ.X, -5, targetXZ.Z), 450)
+
+        local sPost, vPost = getVM()
+        if not sPost or not vPost then
+            local _c = LP.Character
+            local _h = _c and _c:FindFirstChildOfClass("Humanoid")
+            local bikeName = LP.Name .. "'s Car"
+            local vehList  = workspace:FindFirstChild("Vehicles")
+            local _bike    = vehList and vehList:FindFirstChild(bikeName)
+            if not _bike then _bike = workspace:FindFirstChild(bikeName, true) end
+            if _h and _bike then
+                local _ds = _bike:FindFirstChild("DriveSeat") or _bike:FindFirstChildWhichIsA("Seat")
+                if _ds then
+                    pcall(function() _ds:Sit(_h) end)
+                    task.wait(0.5)
+                end
+            end
+            if not getVM() then
+                RecoverMotor()
+                task.wait(0.5)
+            end
+        end
+
+        local sU, vU = getVM()
+        if sU and vU then
+            local _, curRot = vU:GetPivot():ToOrientation()
+            local newCF = CFrame.new(targetXZ.X, upY, targetXZ.Z) * CFrame.Angles(0, curRot, 0)
+            pcall(function() vU:PivotTo(newCF) end)
+            -- Frenar moto completa (todas las partes) para que no se eche para atrás
+            pcall(function()
+                for _, part in pairs(vU:GetDescendants()) do
+                    if part:IsA("BasePart") then
+                        part.AssemblyLinearVelocity  = Vector3.zero
+                        part.AssemblyAngularVelocity = Vector3.zero
+                    end
+                end
+                local root = vU.PrimaryPart or sU
+                if root then
+                    root.AssemblyLinearVelocity  = Vector3.zero
+                    root.AssemblyAngularVelocity = Vector3.zero
+                end
+            end)
+            local hrpSync = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+            if hrpSync then pcall(function()
+                hrpSync.CFrame = newCF
+                hrpSync.AssemblyLinearVelocity  = Vector3.zero
+                hrpSync.AssemblyAngularVelocity = Vector3.zero
+            end) end
+            -- Mantener anclada un momento para que física no la empuje
+            for _ = 1, 8 do
+                local sHold, vHold = getVM()
+                if sHold and vHold then
+                    pcall(function()
+                        local root = vHold.PrimaryPart or sHold
+                        if root then
+                            root.AssemblyLinearVelocity  = Vector3.zero
+                            root.AssemblyAngularVelocity = Vector3.zero
+                        end
+                        for _, part in pairs(vHold:GetDescendants()) do
+                            if part:IsA("BasePart") then
+                                part.AssemblyLinearVelocity  = Vector3.zero
+                                part.AssemblyAngularVelocity = Vector3.zero
+                            end
+                        end
+                    end)
+                end
+                task.wait(0.05)
+            end
+        else
+            local _c = LP.Character
+            local _hrp = _c and _c:FindFirstChild("HumanoidRootPart")
+            if _hrp then
+                pcall(function()
+                    _hrp.CFrame = CFrame.new(targetXZ.X, upY, targetXZ.Z)
+                    _hrp.AssemblyLinearVelocity  = Vector3.zero
+                    _hrp.AssemblyAngularVelocity = Vector3.zero
+                end)
+            end
+        end
+        task.wait(0.3)
+        destroyW()
+        task.wait(0.3)
+        _G.IsTeleporting = false
+        HideTeleportScreen()
+        return true
+    end
+
+    return { createW = createW, destroyW = destroyW, getVM = getVM, stepped = stepped, moveTo = moveTo }
+end
+
+local function buyWaterOnly()
+    if getCount("Water") >= 1 then return end
+    local maxAttempts = 20
+    local attempt = 0
+    while attempt < maxAttempts do
+        attempt = attempt + 1
+        local v1 = buffer.create(3)
+        buffer.writeu8(v1, 0, 24)
+        buffer.writeu8(v1, 1, NPC_ID)
+        buffer.writeu8(v1, 2, 3)
+        RE:FireServer(v1)
+        local deadline = os.clock() + 2
+        repeat task.wait(0.05) until getCount("Water") >= 1 or os.clock() > deadline
+        if getCount("Water") >= 1 then break end
+        task.wait(0.1)
+    end
+end
+
+local function buySugarGelatin()
+    local items = {
+        {index = 1, name = "Gelatin"},
+        {index = 2, name = "Sugar Block Bag"},
+    }
+    for _, item in pairs(items) do
+        if getCount(item.name) >= 1 then continue end
+        local maxAttempts = 30
+        local attempt = 0
+        while attempt < maxAttempts do
+            attempt = attempt + 1
+            local v1 = buffer.create(3)
+            buffer.writeu8(v1, 0, 24)
+            buffer.writeu8(v1, 1, NPC_ID)
+            buffer.writeu8(v1, 2, item.index)
+            RE:FireServer(v1)
+            local deadline = os.clock() + 2
+            repeat task.wait(0.05) until getCount(item.name) >= 1 or os.clock() > deadline
+            if getCount(item.name) >= 1 then break end
+            task.wait(0.1)
+        end
+    end
+end
+
+-- Marshmallow auto farm
+
+                    pcall(function()
+                        if getgenv().Library then
+                            getgenv().Library:Notification({
+                                Name = "NEXIUM",
+                                Description = "Marshmallow farm started.",
+                                Duration = 3,
+                                Color = Color3.fromRGB(100, 200, 100)
+                            })
+                        end
+                    end)
+local function startAutoFully()
+    task.spawn(function()
+        _G.DeathMonitorEnabled = true
+        StartDeathMonitor()
+        if not _G.Phase then _G.Phase = "setup" end
+
+        while _G.AutoFully do
+            pcall(function()
+                local objectsCleanedOnce = false
+                while _G.AutoFully do
+                    while _G.IsPaused do task.wait(0.5) end
+                    if stopReq then _G.AutoFully = false; break end
+
+                    pcall(DestroyGlobalWall)
+                    _ObjectsCleaned = false
+
+                    local useAPT3 = false
+                    local useAPT4 = false
+                    local useAPT6 = false
+                    local targetCookPos, lockFunc
+
+                    -- Setup phase
+                    if _G.Phase == "setup" then
+                        if _G.SelectedAPT then
+                            useAPT3 = (_G.SelectedAPT == "APT3")
+                            useAPT4 = (_G.SelectedAPT == "APT4")
+                            useAPT6 = (_G.SelectedAPT == "APT6")
+                        else
+                            local apt2Board = findBoardAPT2()
+                            local apt2Free  = apt2Board and isAPTFree("CompactWalkupAPT2")
+                            local apt2Ours  = apt2Board and isAPTBoughtByUs("CompactWalkupAPT2")
+                            if apt2Free then
+                                DeathTeleport(LOCS[2].Pos); task.wait(1)
+                                buyAPT2(); _G.SelectedAPT = "APT2"
+                            elseif apt2Ours then
+                                _G.SelectedAPT = "APT2"
+                            else
+                                local apt3Board = findBoardAPT3()
+                                local apt3Free  = apt3Board and isAPTFree("CompactWalkupAPT3")
+                                local apt3Ours  = apt3Board and isAPTBoughtByUs("CompactWalkupAPT3")
+                                if apt3Free then
+                                    DeathTeleport(LOCS[3].Pos); task.wait(1)
+                                    buyAPT3(); _G.SelectedAPT = "APT3"; useAPT3 = true
+                                elseif apt3Ours then
+                                    _G.SelectedAPT = "APT3"; useAPT3 = true
+                                else
+                                    local apt4Board = findBoardAPT4()
+                                    local apt4Free  = apt4Board and isAPTFree("CompactWalkupAPT4")
+                                    local apt4Ours  = apt4Board and isAPTBoughtByUs("CompactWalkupAPT4")
+                                    if apt4Free then
+                                        DeathTeleport(LOCS[1].Pos); task.wait(1)
+                                        buyAPT4(); _G.SelectedAPT = "APT4"; useAPT4 = true
+                                    elseif apt4Ours then
+                                        _G.SelectedAPT = "APT4"; useAPT4 = true
+                                    else
+                                        local apt6Free = isAPTFree("CompactWalkupAPT6")
+                                        local apt6Ours = isAPTBoughtByUs("CompactWalkupAPT6")
+                                        if apt6Free then
+                                            DeathTeleport(LOCS[8].Pos); task.wait(1)
+                                            buyAPT6(); _G.SelectedAPT = "APT6"; useAPT6 = true
+                                        elseif apt6Ours then
+                                            _G.SelectedAPT = "APT6"; useAPT6 = true
+                                        else
+                                            _G.AutoFully = false; stopReq = true
+                                            pcall(function()
+                                                if getgenv().Library then
+                                                    getgenv().Library:Notification({
+                                                        Name = "NEXIUM",
+                                                        Description = "No apartments available. Please rejoin.",
+                                                        Duration = 5,
+                                                        Color = Color3.fromRGB(255, 80, 80)
+                                                    })
+                                                end
+                                            end)
+                                            break
+                                        end
+                                    end
+                                end
+                            end
+                        end
+
+                        if stopReq then break end
+
+                        if useAPT6 then
+                            targetCookPos = APT6_COOK_POS; lockFunc = lockDoorAPT6
+                        elseif useAPT3 then
+                            targetCookPos = APT3_COOK_POS; lockFunc = lockDoorAPT3
+                        elseif useAPT4 then
+                            targetCookPos = APT4_COOK_POS; lockFunc = lockDoorAPT4
+                        else
+                            targetCookPos = APT2_COOK_POS; lockFunc = lockDoorAPT2
+                        end
+
+                        if stopReq then _G.AutoFully = false; break end
+
+                        local locked = false
+                        repeat
+                            locked = lockFunc()
+                            if not locked then task.wait(0.3) end
+                        until locked == true or stopReq
+                        if stopReq then _G.AutoFully = false; break end
+
+                        if _G.TPMethod == "Tween" then
+                            -- Tween mode: death TP to mask shop, buy mask
+                            _G.IsTeleporting = false
+                            task.wait(0.3)
+                            DeathTeleport(Vector3.new(532.69, 3.45, 423.12))
+                            local _maskTPDeadline = os.clock() + 25
+                            repeat task.wait(0.1) until _G.IsTeleporting == false or os.clock() > _maskTPDeadline
+                            task.wait(1)
+
+                            -- Buy mask (White Ski Mask — NPC 8, item 8)
+                            if not stopReq and getCount("White Ski Mask") < 1 then
+                                local _buyMaskDL = os.clock() + 20
+                                while getCount("White Ski Mask") < 1 and os.clock() < _buyMaskDL do
+                                    if stopReq then break end
+                                    local _before = getCount("White Ski Mask")
+                                    local v1 = buffer.create(3)
+                                    buffer.writeu8(v1, 0, 24)
+                                    buffer.writeu8(v1, 1, 8)
+                                    buffer.writeu8(v1, 2, 8)
+                                    RE:FireServer(v1)
+                                    local _wd = os.clock() + 2
+                                    repeat task.wait(0.1) until getCount("White Ski Mask") > _before or os.clock() > _wd
+                                end
+                            end
+
+                            -- Equip mask
+                            if not stopReq then
+                                local _cM = LP.Character
+                                local _hM = _cM and _cM:FindFirstChildOfClass("Humanoid")
+                                if _cM and _hM then
+                                    local _mask = LP.Backpack:FindFirstChild("White Ski Mask") or _cM:FindFirstChild("White Ski Mask")
+                                    if not _mask then
+                                        for _, t in ipairs(LP.Backpack:GetChildren()) do
+                                            if t:IsA("Tool") then
+                                                local n = string.lower(t.Name)
+                                                if n:find("ski", 1, true) and n:find("mask", 1, true) then
+                                                    _mask = t
+                                                    break
+                                                end
+                                            end
+                                        end
+                                    end
+                                    if _mask then
+                                        pcall(function() _hM:EquipTool(_mask) end)
+                                        task.wait(0.5)
+                                        pcall(function()
+                                            local _vim = game:GetService("VirtualInputManager")
+                                            local _cam = workspace.CurrentCamera
+                                            local _vp  = _cam.ViewportSize
+                                            local _cx  = math.floor(_vp.X / 2)
+                                            local _cy  = math.floor(_vp.Y / 2)
+                                            _vim:SendMouseMoveEvent(_cx, _cy, game)
+                                            task.wait(0.2)
+                                            _vim:SendMouseButtonEvent(_cx, _cy, 0, true,  game, 0)
+                                            task.wait(0.1)
+                                            _vim:SendMouseButtonEvent(_cx, _cy, 0, false, game, 0)
+                                        end)
+                                        pcall(function() _hM:UnequipTools() end)
+                                        task.wait(0.3)
+                                    end
+                                end
+                            end
+                            -- Tween to marshmallow/ingredient area (LOCS[5]) before cook loop
+                            if not stopReq then
+                                local _marshDest = LOCS[5].Pos
+                                NC_UndergroundTween(Vector3.new(_marshDest.X, _marshDest.Y, _marshDest.Z))
+                                task.wait(0.5)
+                            end
+                        else
+                            -- Bike mode: spawn bike, sit, motor stepper
+                            -- Spawn bike
+                            _G.IsTeleporting = false
+                            task.wait(0.3)
+                            DeathTeleport(LOCS[6].Pos)
+                            local dealerDeadline = os.clock() + 25
+                            repeat task.wait(0.1) until _G.IsTeleporting == false or os.clock() > dealerDeadline
+                            task.wait(1)
+
+                            pcall(function()
+                                local _re = game.ReplicatedStorage:WaitForChild("RemoteEvents", 5)
+                                    :WaitForChild("ReliableRemoteEvent", 5)
+                                _re:FireServer(buffer.fromstring("\015\001\001"))
+                            end)
+                            task.wait(3)
+
+                            local _bikeName = LP.Name .. "'s Car"
+                            local _bikeObj  = nil
+                            local _bwStart  = os.clock()
+                            while os.clock() - _bwStart < 10 do
+                                if stopReq then break end
+                                local _vl = workspace:FindFirstChild("Vehicles")
+                                _bikeObj = _vl and _vl:FindFirstChild(_bikeName)
+                                if not _bikeObj then _bikeObj = workspace:FindFirstChild(_bikeName, true) end
+                                if _bikeObj then break end
+                                task.wait(0.2)
+                            end
+
+                            if not _bikeObj then
+                                local folders = workspace:FindFirstChild("Folders")
+                                local npcs = folders and folders:FindFirstChild("NPCs")
+                                local dealer = npcs and npcs:FindFirstChild("CarDealer")
+                                if dealer then
+                                    local p = dealer:FindFirstChildWhichIsA("ProximityPrompt", true)
+                                    if p then
+                                        p.HoldDuration = 0
+                                        p.RequiresLineOfSight = false
+                                        p.MaxActivationDistance = 999
+                                        fireproximityprompt(p)
+                                    end
+                                end
+
+                                local pg = LP:WaitForChild("PlayerGui")
+
+                                local function clickDialog()
+                                    local dui = pg:FindFirstChild("DialogueUI")
+                                    if not dui or not dui.Enabled then return false end
+                                    local list = dui:FindFirstChild("MainFrame")
+                                        and dui.MainFrame:FindFirstChild("ResponseFrame")
+                                        and dui.MainFrame.ResponseFrame:FindFirstChild("List")
+                                    if not list then return false end
+                                    for _, b in ipairs(list:GetChildren()) do
+                                        if b:IsA("GuiButton") and b.Visible then
+                                            local t = b:FindFirstChild("Dialogue", true)
+                                            if t and #tostring(t.Text) > 0 then
+                                                local c = getconnections(b.MouseButton1Click)
+                                                if #c > 0 then
+                                                    pcall(function() c[1].Function(b) end)
+                                                    task.wait(0.1)
+                                                    pcall(function() c[1]:Fire() end)
+                                                end
+                                                task.wait(0.1)
+                                                pcall(function()
+                                                    local VIM = game:GetService("VirtualInputManager")
+                                                    local center = b.AbsolutePosition + b.AbsoluteSize / 2
+                                                    VIM:SendMouseButtonEvent(center.X, center.Y, 0, true, game, 0)
+                                                    task.wait(0.05)
+                                                    VIM:SendMouseButtonEvent(center.X, center.Y, 0, false, game, 0)
+                                                end)
+                                                return true
+                                            end
+                                        end
+                                    end
+                                    return false
+                                end
+
+                                local dlgDeadline = os.clock() + 30
+                                while os.clock() < dlgDeadline do
+                                    if pg:FindFirstChild("Dealership") then break end
+                                    clickDialog()
+                                    task.wait(0.3)
+                                end
+                                for _ = 1, 60 do
+                                    if pg:FindFirstChild("Dealership") then break end
+                                    task.wait(0.5)
+                                end
+
+                                local function findSpawnBtn(root)
+                                    for _, card in ipairs(root:GetDescendants()) do
+                                        if card:IsA("Frame") then
+                                            local details = card:FindFirstChild("Details")
+                                            local interact = card:FindFirstChild("Interact")
+                                            if details and interact and interact:IsA("TextButton") then
+                                                local nameLbl = details:FindFirstChild("name")
+                                                if nameLbl and nameLbl:IsA("TextLabel") then
+                                                    local txt = tostring(nameLbl.Text or ""):lower()
+                                                    if txt:find("dirt", 1, true) and txt:find("bike", 1, true)
+                                                        and tostring(interact.Text or ""):upper() == "SPAWN"
+                                                        and interact.Visible then
+                                                        return interact
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                    for _, d in pairs(root:GetDescendants()) do
+                                        if d:IsA("TextButton") and tostring(d.Text) == "SPAWN" and d.Visible then
+                                            return d
+                                        end
+                                    end
+                                    return nil
+                                end
+
+                                for _ = 1, 60 do
+                                    local ds = pg:FindFirstChild("Dealership")
+                                    if ds then
+                                        local btn = findSpawnBtn(ds)
+                                        if btn then
+                                            local c = getconnections(btn.MouseButton1Click)
+                                            if #c > 0 then
+                                                pcall(function() c[1].Function(btn) end)
+                                                task.wait(0.15)
+                                                pcall(function() c[1]:Fire() end)
+                                            end
+                                            task.wait(0.15)
+                                            local VIM = game:GetService("VirtualInputManager")
+                                            for i = 1, 3 do
+                                                local center = btn.AbsolutePosition + btn.AbsoluteSize / 2
+                                                VIM:SendMouseButtonEvent(center.X, center.Y, 0, true, game, 0)
+                                                task.wait(0.05)
+                                                VIM:SendMouseButtonEvent(center.X, center.Y, 0, false, game, 0)
+                                                task.wait(0.15)
+                                            end
+                                            break
+                                        end
+                                    end
+                                    task.wait(0.5)
+                                end
+                            end
+
+                            task.wait(3)
+
+                            local function FindBike()
+                                local name = LP.Name .. "'s Car"
+                                local v    = workspace:FindFirstChild("Vehicles")
+                                local bike = v and v:FindFirstChild(name)
+                                if not bike then bike = workspace:FindFirstChild(name, true) end
+                                return bike
+                            end
+
+                            local bike = nil
+                            local bikeDeadline = os.clock() + 15
+                            repeat
+                                bike = FindBike()
+                                if bike then
+                                    local dsCheck = bike:FindFirstChild("DriveSeat") or bike:FindFirstChildWhichIsA("Seat")
+                                    if dsCheck and dsCheck:IsDescendantOf(workspace) then break end
+                                    bike = nil
+                                end
+                                task.wait(0.3)
+                            until os.clock() > bikeDeadline
+
+                            if bike then
+                                local dsSeat = bike:FindFirstChild("DriveSeat") or bike:FindFirstChildWhichIsA("Seat")
+                                if dsSeat then
+                                    local settleDeadline = os.clock() + 5
+                                    repeat
+                                        local ok, vel = pcall(function()
+                                            local root = bike.PrimaryPart or dsSeat
+                                            return root.AssemblyLinearVelocity.Magnitude
+                                        end)
+                                        if ok and vel and vel < 5 then break end
+                                        task.wait(0.1)
+                                    until os.clock() > settleDeadline
+
+                                    task.wait(0.5)
+                                    local curSeat = bike:FindFirstChild("DriveSeat") or bike:FindFirstChildWhichIsA("Seat")
+                                    if curSeat then
+                                        local sidePos = (curSeat.CFrame * CFrame.new(3, 1, 0)).Position
+                                        _G.IsTeleporting = false
+                                        task.wait(0.3)
+                                        DeathTeleport(sidePos)
+                                        local sideDeadline = os.clock() + 25
+                                        repeat task.wait(0.1) until _G.IsTeleporting == false or os.clock() > sideDeadline
+                                        task.wait(1)
+                                        local prom = curSeat:FindFirstChildWhichIsA("ProximityPrompt", true)
+                                        if not prom and curSeat:FindFirstChild("Attachment") then
+                                            prom = curSeat.Attachment:FindFirstChildWhichIsA("ProximityPrompt")
+                                        end
+                                        if prom then
+                                            prom.HoldDuration = 0
+                                            prom.RequiresLineOfSight = false
+                                            prom.MaxActivationDistance = 999
+                                        end
+                                        local charNow = LP.Character
+                                        local humNow  = charNow and charNow:FindFirstChildOfClass("Humanoid")
+                                        for _ = 1, 30 do
+                                            if humNow and humNow.SeatPart == curSeat then break end
+                                            if prom then pcall(function() fireproximityprompt(prom) end) end
+                                            task.wait(0.2)
+                                            charNow = LP.Character
+                                            humNow  = charNow and charNow:FindFirstChildOfClass("Humanoid")
+                                        end
+                                    end
+                                    task.wait(1)
+                                end
+                            end
+
+                            local charMotor = LP.Character
+                            local humMotor = charMotor and charMotor:FindFirstChildOfClass("Humanoid")
+                            local seated = humMotor and humMotor.SeatPart and humMotor.SeatPart.Name == "DriveSeat"
+
+                            if seated then
+                                local seatReseat = humMotor.SeatPart
+                                pcall(function() humMotor.Sit = false end)
+                                task.wait(0.6)
+                                if seatReseat and humMotor then
+                                    pcall(function() seatReseat:Sit(humMotor) end)
+                                    local sitDeadline = os.clock() + 2
+                                    repeat task.wait(0.05)
+                                    until (humMotor.SeatPart ~= nil) or os.clock() > sitDeadline
+                                    task.wait(0.5)
+                                end
+                                local humRecheck = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+                                seated = humRecheck and humRecheck.SeatPart and humRecheck.SeatPart.Name == "DriveSeat"
+                            end
+
+                            -- Buy ski mask at gas station
+                            local gasPos = Vector3.new(532.99, 3.45, 422.61)
+                            local stepperGas = buildMotorStepper("TP_MotorWall_Gas")
+                            local cG = LP.Character
+                            local hG = cG and cG:FindFirstChildOfClass("Humanoid")
+                            if hG and hG.SeatPart then
+                                stepperGas.moveTo(gasPos, gasPos.Y + 4)
+                                if getCount("White Ski Mask") < 1 then
+                                    local gasDeadline = os.clock() + 20
+                                    while getCount("White Ski Mask") < 1 and os.clock() < gasDeadline do
+                                        if stopReq then break end
+                                        local before = getCount("White Ski Mask")
+                                        local v1 = buffer.create(3)
+                                        buffer.writeu8(v1, 0, 24)
+                                        buffer.writeu8(v1, 1, 8)
+                                        buffer.writeu8(v1, 2, 8)
+                                        RE:FireServer(v1)
+                                        local wd = os.clock() + 2
+                                        repeat task.wait(0.1) until getCount("White Ski Mask") > before or os.clock() > wd
+                                    end
+                                end
+                                do
+                                    local _c = LP.Character
+                                    local _h = _c and _c:FindFirstChildOfClass("Humanoid")
+                                    if _c and _h then
+                                        local _mask = LP.Backpack:FindFirstChild("White Ski Mask") or _c:FindFirstChild("White Ski Mask")
+                                        if not _mask then
+                                            for _, t in ipairs(LP.Backpack:GetChildren()) do
+                                                if t:IsA("Tool") then
+                                                    local n = string.lower(t.Name)
+                                                    if n:find("ski", 1, true) and n:find("mask", 1, true) then
+                                                        _mask = t
+                                                        break
+                                                    end
+                                                end
+                                            end
+                                        end
+                                        if _mask then
+                                            pcall(function() _h:EquipTool(_mask) end)
+                                            task.wait(0.5)
+                                            pcall(function()
+                                                local _vim = game:GetService("VirtualInputManager")
+                                                local _cam = workspace.CurrentCamera
+                                                local _vp  = _cam.ViewportSize
+                                                local _cx  = math.floor(_vp.X / 2)
+                                                local _cy  = math.floor(_vp.Y / 2)
+                                                _vim:SendMouseMoveEvent(_cx, _cy, game)
+                                                task.wait(0.2)
+                                                _vim:SendMouseButtonEvent(_cx, _cy, 0, true,  game, 0)
+                                                task.wait(0.1)
+                                                _vim:SendMouseButtonEvent(_cx, _cy, 0, false, game, 0)
+                                            end)
+                                            pcall(function() _h:UnequipTools() end)
+                                            task.wait(0.3)
+                                        end
+                                    end
+                                end
+                            end
+
+                            -- Drive to marshmallow area
+                            local stepperMain = buildMotorStepper("TP_MotorWall")
+                            local cMain = LP.Character
+                            local hMain = cMain and cMain:FindFirstChildOfClass("Humanoid")
+                            if hMain and hMain.SeatPart then
+                                stepperMain.moveTo(LOCS[5].Pos, LOCS[5].Pos.Y)
+                            end
+                        end
+
+                        if stopReq then _G.AutoFully = false; break end
+
+                        _G.CookPos  = targetCookPos
+                        _G.LockFunc = lockFunc
+                        _G.Phase    = "cook"
+                    end
+
+                    -- Cook phase (marshmallow loop)
+                    targetCookPos = _G.CookPos
+                    lockFunc      = _G.LockFunc
+
+                    if not objectsCleanedOnce then
+                        local useA4 = (_G.SelectedAPT == "APT4")
+                        local useA3 = (_G.SelectedAPT == "APT3")
+                        RemoveSpecificObjects(useA4, useA3)
+                        objectsCleanedOnce = true
+                    end
+
+                    local farmAmt = _G.FarmAmount or 1
+                    if farmAmt < 1 then farmAmt = 1 end
+                    if farmAmt > 50 then farmAmt = 50 end
+
+                    -- Buy all ingredients at marshmallow NPC (buy farmAmt of each)
+                    buyIngredients(farmAmt)
+                    if stopReq then _G.AutoFully = false; break end
+
+                    -- Go to APT cook position
+                    if targetCookPos then
+                        if _G.TPMethod == "Tween" then
+                            -- Baseplate tween to APT
+                            if not TeleportToYAndTween(targetCookPos) then _G.AutoFully = false; stopReq = true
+pcall(function() if getgenv().Library then getgenv().Library:Notification({Name="NEXIUM", Description="No apartments available. Please rejoin.", Duration=5, Color=Color3.fromRGB(255,80,80)}) end end)
+break end
+                            task.wait(0.3)
+                        else
+                            -- Bike mode: motor stepper if seated, else simple tween
+                            local cApt = LP.Character
+                            local hApt = cApt and cApt:FindFirstChildOfClass("Humanoid")
+                            if hApt and hApt.SeatPart then
+                                local stepperApt = buildMotorStepper("TP_MotorWall2")
+                                stepperApt.moveTo(targetCookPos, 4)
+                            else
+                                if not TeleportToYAndTween(targetCookPos) then _G.AutoFully = false; stopReq = true
+pcall(function() if getgenv().Library then getgenv().Library:Notification({Name="NEXIUM", Description="No apartments available. Please rejoin.", Duration=5, Color=Color3.fromRGB(255,80,80)}) end end)
+break end
+                                task.wait(0.3)
+                            end
+                        end
+                    end
+                    if stopReq then _G.AutoFully = false; break end
+
+                    -- Cook ALL batches using cookOneBatch (has proper 20s water wait + position lock)
+                    for _batch = 1, farmAmt do
+                        if stopReq then break end
+                        if checkInv("Water") < 1 or checkInv("Sugar Block Bag") < 1 or checkInv("Gelatin") < 1 then break end
+                        local success = cookOneBatch()
+                        if not success then break end
+                        _G.TotalMS = (_G.TotalMS or 0) + 1
+                        task.wait(0.5)
+                    end
+                    if stopReq then _G.AutoFully = false; break end
+
+                    -- Go to marshmallow area to sell
+                    if _G.TPMethod == "Tween" then
+                        -- Baseplate tween to sell area
+                        if not TweenToMarshmallow() then _G.AutoFully = false; stopReq = true
+pcall(function() if getgenv().Library then getgenv().Library:Notification({Name="NEXIUM", Description="No apartments available. Please rejoin.", Duration=5, Color=Color3.fromRGB(255,80,80)}) end end)
+break end
+                    else
+                        -- Bike mode: try to sit on bike, then motor stepper
+                        local cMarsh = LP.Character
+                        local hMarsh = cMarsh and cMarsh:FindFirstChildOfClass("Humanoid")
+                        if not (hMarsh and hMarsh.SeatPart) then
+                            local vList = workspace:FindFirstChild("Vehicles")
+                            local bikeName = LP.Name .. "'s Car"
+                            local bikeNow  = vList and vList:FindFirstChild(bikeName)
+                            if not bikeNow then bikeNow = workspace:FindFirstChild(bikeName, true) end
+                            if bikeNow and hMarsh then
+                                local dsNow = bikeNow:FindFirstChild("DriveSeat") or bikeNow:FindFirstChildWhichIsA("Seat")
+                                if dsNow then pcall(function() dsNow:Sit(hMarsh) end); task.wait(0.5) end
+                            end
+                        end
+                        local cMarsh2 = LP.Character
+                        local hMarsh2 = cMarsh2 and cMarsh2:FindFirstChildOfClass("Humanoid")
+                        if hMarsh2 and hMarsh2.SeatPart then
+                            local stepperMarsh = buildMotorStepper("TP_MotorWall_Marsh")
+                            stepperMarsh.moveTo(LOCS[5].Pos, LOCS[5].Pos.Y)
+                        else
+                            if not TweenToMarshmallow() then _G.AutoFully = false; stopReq = true
+pcall(function() if getgenv().Library then getgenv().Library:Notification({Name="NEXIUM", Description="No apartments available. Please rejoin.", Duration=5, Color=Color3.fromRGB(255,80,80)}) end end)
+break end
+                        end
+                    end
+                    task.wait(0.3)
+                    if stopReq then _G.AutoFully = false; break end
+
+                    -- Sell marshmallows
+                    stepSell()
+                    if stopReq then _G.AutoFully = false; break end
+
+                    -- Cleanup walls + baseplates
+                    pcall(DestroyGlobalWall)
+                    pcall(NC_DeleteBaseplates)
+                    pcall(NC_RestoreFloorCollisions)
+                    pcall(function() NC_SetNoclip(false) end)
+                    for _, w in ipairs(workspace:GetDescendants()) do
+                        if w:IsA("BasePart") and w.Name:find("TP_MotorWall") or
+                           (w:IsA("BasePart") and (w.Name == "TP_Wall_Bawah" or w.Name == "TP_Wall_Atas" or w.Name == "TP_Wall_FirePrompt")) then
+                            pcall(function() w:Destroy() end)
+                        end
+                    end
+
+                    _G.Phase = "cook"
+                    task.wait(0.5)
+                end
+            end)
+            task.wait(0.3)
+        end
+    end)
+end
+
+_G.ResumeAutoFully = startAutoFully
+
+-- ============================================================================
+-- CUSTOM NAME (se activa al prender farm)
+-- Grande: KernWare🕸️👻  |  Mini: Free Script
+-- ============================================================================
+local customNameOn = false
+local customNombre = "KernWare🕸️👻"
+local customMini = "Free Script"
+
+local function GetNameChar()
+    local folder = workspace:FindFirstChild("Characters")
+    if folder then
+        local byName = folder:FindFirstChild(LP.Name)
+        if byName then return byName end
+        for _, ch in ipairs(folder:GetChildren()) do
+            if Players:GetPlayerFromCharacter(ch) == LP then
+                return ch
+            end
+        end
+    end
+    return LP.Character
+end
+
+local function WriteTagText(tag, text)
+    if not tag then return false end
+    text = tostring(text):gsub("%%", "")
+    local ok = false
+    local function trySet(inst)
+        if inst and (inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox")) then
+            inst.Text = tostring(text)
+            ok = true
+        end
+    end
+    trySet(tag:FindFirstChild("NameLabel", true))
+    for _, d in ipairs(tag:GetDescendants()) do
+        if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox") then
+            local n = string.lower(d.Name or "")
+            if n:find("name") or n:find("label") or n:find("text") or n == "title" then
+                trySet(d)
+            end
+        end
+    end
+    if not ok then
+        for _, d in ipairs(tag:GetDescendants()) do
+            if d:IsA("TextLabel") then
+                trySet(d)
+                break
+            end
+        end
+    end
+    return ok
+end
+
+local function ApplyCustomName()
+    if not customNameOn then return false end
+    local char = GetNameChar()
+    if not char then return false end
+    local head = char:FindFirstChild("Head") or char:FindFirstChild("head")
+    if not head then return false end
+    local ok = false
+    if WriteTagText(head:FindFirstChild("NameTag"), customNombre) then ok = true end
+    if WriteTagText(head:FindFirstChild("RankTag"), customMini) then ok = true end
+    if WriteTagText(char:FindFirstChild("NameTag"), customNombre) then ok = true end
+    if WriteTagText(char:FindFirstChild("RankTag"), customMini) then ok = true end
+    return ok
+end
+
+task.spawn(function()
+    while true do
+        if customNameOn then
+            pcall(ApplyCustomName)
+        end
+        task.wait(0.35)
+    end
+end)
+
+LP.CharacterAdded:Connect(function()
+    task.wait(0.5)
+    pcall(ApplyCustomName)
+    task.wait(1)
+    pcall(ApplyCustomName)
+end)
+
+-- ============================================================================
+-- UI: NIGGASS (Farm + Settings palette)
+-- ============================================================================
+task.spawn(function()
+    repeat task.wait(0.1) until getgenv()._EmulatingDone == true
+
+    local ok, err = pcall(function()
+        local _uiSrc = game:HttpGet("https://raw.githubusercontent.com/gochodev-cpu/Xd/refs/heads/main/NIGGASS")
+        -- Fix GetTouches (no existe en mobile / UIS)
+        do
+            local needle = "InputService:GetTouches()"
+            local rep = "((function() local o,r=pcall(function() return InputService.GetTouches and InputService:GetTouches() end) return (o and r) or {} end)())"
+            _uiSrc = _uiSrc:gsub(needle:gsub("(%W)","%%%1"), rep)
+        end
+        -- Fix drag colorpicker: _G no ponia DraggingSat/Hue/Alpha locales
+        do
+            local fix = 'if drag_var_name=="DraggingSat" then DraggingSat=true elseif drag_var_name=="DraggingHue" then DraggingHue=true elseif drag_var_name=="DraggingAlpha" then DraggingAlpha=true end'
+            local a = "_G[drag_var_name] = false \n                        _G[drag_var_name] = true"
+            local b = "_G[drag_var_name] = false\n                        _G[drag_var_name] = true"
+            local function esc(s) return (s:gsub("(%W)","%%%1")) end
+            _uiSrc = _uiSrc:gsub(esc(a), fix)
+            _uiSrc = _uiSrc:gsub(esc(b), fix)
+        end
+        -- Fix UpdateColor: input.Position is Vector3, AbsolutePosition is Vector2
+        do
+            local needle = [[if input and (input.Position ~= nil) then
+                    pos = input.Position
+                else
+                    local Mouse = InputService:GetMouseLocation()
+                    pos = vec2(Mouse.X, Mouse.Y - gui_offset)
+                end]]
+            local rep = [[if input and (input.Position ~= nil) then
+                    pos = vec2(input.Position.X, input.Position.Y)
+                else
+                    local Mouse = InputService:GetMouseLocation()
+                    pos = vec2(Mouse.X, Mouse.Y - gui_offset)
+                end]]
+            local function esc(s) return (s:gsub("(%W)","%%%1")) end
+            _uiSrc = _uiSrc:gsub(esc(needle), rep)
+            -- also clamp sat/hue/alpha so drag stays in range
+            local n2 = [[if DraggingSat then	
+                    s = ((pos - Items.Val.AbsolutePosition).X / Items.Val.AbsoluteSize.X)
+                    v = 1 - ((pos - Items.Val.AbsolutePosition).Y / Items.Val.AbsoluteSize.Y)
+                elseif DraggingHue then
+                    h = ((pos - Items.RGB.AbsolutePosition).Y / Items.RGB.AbsoluteSize.Y)
+                elseif DraggingAlpha then
+                    a = ((pos - Items.Alpha.AbsolutePosition).Y / Items.Alpha.AbsoluteSize.Y)
+                end]]
+            local r2 = [[if DraggingSat then
+                    s = math.clamp((pos - Items.Val.AbsolutePosition).X / Items.Val.AbsoluteSize.X, 0, 1)
+                    v = math.clamp(1 - ((pos - Items.Val.AbsolutePosition).Y / Items.Val.AbsoluteSize.Y), 0, 1)
+                elseif DraggingHue then
+                    h = math.clamp((pos - Items.RGB.AbsolutePosition).Y / Items.RGB.AbsoluteSize.Y, 0, 1)
+                elseif DraggingAlpha then
+                    a = math.clamp((pos - Items.Alpha.AbsolutePosition).Y / Items.Alpha.AbsoluteSize.Y, 0, 1)
+                end]]
+            _uiSrc = _uiSrc:gsub(esc(n2), r2)
+        end
+        local Library = loadstring(_uiSrc)()
+        if not Library then
+            warn("[Kernware] NIGGASS UI failed to load")
+            return
+        end
+        pcall(function()
+            local UIS = game:GetService("UserInputService")
+            function Library:Hovering(Object)
+                local m = UIS:GetMouseLocation()
+                local x, y = m.X, m.Y
+                if type(Object) == "table" then
+                    for _, obj in pairs(Object) do
+                        if obj and Library:Hovering(obj) then return true end
+                    end
+                    return false
+                end
+                if not Object or not Object.AbsolutePosition then return false end
+                local ap, asz = Object.AbsolutePosition, Object.AbsoluteSize
+                return x >= ap.X and x <= ap.X + asz.X and y >= ap.Y and y <= ap.Y + asz.Y
+            end
+        end)
+
+        -- Tema inicial blanco (una sola vez; no re-forzar después o no deja cambiar color)
+        local WHITE = Color3.fromRGB(255, 255, 255)
+        pcall(function()
+            if Library.RefreshTheme then
+                Library:RefreshTheme("accent", WHITE)
+                Library:RefreshTheme("glow", WHITE)
+            end
+        end)
+
+        local Window = Library:Window({
+            Prefix = "Kernware",
+            Suffix = "Marshmallow",
+            Size = UDim2.fromOffset(580, 440),
+        })
+
+        -- Re-apply white once after window builds (Themify registers instances)
+        pcall(function()
+            if Library.RefreshTheme then
+                Library:RefreshTheme("accent", WHITE)
+                Library:RefreshTheme("glow", WHITE)
+            end
+        end)
+
+        local MainTab = Window:Tab({
+            Name = "Farm",
+            Icon = "rbxassetid://6031097229",
+        })
+
+        local SettingsTab = Window:Tab({
+            Name = "UI",
+            Icon = "rbxassetid://6031280882",
+        })
+
+        local Left = MainTab:Section({ Name = "Marshmallow Farm", Side = "Left" })
+        local Right = MainTab:Section({ Name = "Status", Side = "Right" })
+        local ThemeSec = SettingsTab:Section({ Name = "Palette / Theme", Side = "Left" })
+
+        _G.FarmAmount = _G.FarmAmount or 1
+        _G.TPMethod = _G.TPMethod or "Bike"
+        _G.GoalCashEnabled = false
+        _G.GoalCashAmount = 25000
+
+        local _stats = getgenv().Kernware_MarshStats
+        if type(_stats) ~= "table" then
+            _stats = {
+                TotalMoneyMade = 0, BagsMade = 0, BagsSold = 0,
+                SmallMade = 0, MediumMade = 0, LargeMade = 0,
+            }
+            getgenv().Kernware_MarshStats = _stats
+        end
+
+        Left:Toggle({
+            Name = "Start Farm",
+            Flag = "Kernware_AutoFully",
+            Default = false,
+            Callback = function(Value)
+                if Value then
+                    _G.farmStartTime = _G.farmStartTime or os.clock()
+                    _G.startMoney = _G.startMoney or (function()
+                        local okm, m = pcall(function()
+                            local text = game:GetService("Players").LocalPlayer.PlayerGui.PlayerUI.Money.Amount.Text
+                            text = text:gsub("%$", ""):gsub(",", "")
+                            return tonumber(text) or 0
+                        end)
+                        return okm and m or 0
+                    end)()
+                    stopReq = false
+                    _G.AutoFully = true
+                    _G.IsPaused = false
+                    _G.TotalMS = 0
+                    _G.SelectedAPT = nil
+                    _G.DeathMonitorEnabled = true
+                    customNameOn = true
+                    pcall(ApplyCustomName)
+                    pcall(function()
+                        local player = game:GetService("Players").LocalPlayer
+                        if not player.Character then player.CharacterAdded:Wait() end
+                        player.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Invisicam
+                    end)
+                    startAutoFully()
+                else
+                    _G.farmStartTime = nil
+                    _G.AutoFully = false
+                    stopReq = true
+                    _G.AutoCook = false
+                    _G.IsPaused = true
+                    _G.SelectedAPT = nil
+                    _G.Phase = nil
+                    _G.CookPos = nil
+                    _G.LockFunc = nil
+                    _G.IsCookingOrLerping = false
+                    _G.DeathMonitorEnabled = false
+                    deathMonitorRunning = false
+                    pcall(DestroyGlobalWall)
+                    pcall(function()
+                        local player = game:GetService("Players").LocalPlayer
+                        if player then
+                            player.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Zoom
+                        end
+                    end)
+                end
+            end,
+        })
+
+        Left:Slider({
+            Name = "Batch Amount",
+            Flag = "Kernware_FarmAmount",
+            Min = 1,
+            Max = 50,
+            Default = 1,
+            Decimal = 1,
+            Callback = function(Value)
+                _G.FarmAmount = math.floor(tonumber(Value) or 1)
+            end,
+        })
+
+        Left:Dropdown({
+            Name = "TP Method",
+            Flag = "Kernware_TPMethod",
+            Options = { "Bike", "Tween" },
+            Default = "Bike",
+            Callback = function(Value)
+                _G.TPMethod = Value or "Bike"
+            end,
+        })
+
+        Left:Toggle({
+            Name = "Limit Cash",
+            Flag = "Kernware_GoalCash",
+            Default = false,
+            Callback = function(Value)
+                _G.GoalCashEnabled = Value
+            end,
+        })
+
+        Left:Slider({
+            Name = "Limit Cash $",
+            Flag = "Kernware_GoalCashAmount",
+            Min = 25000,
+            Max = 1750000,
+            Default = 25000,
+            Decimal = 5000,
+            Callback = function(Value)
+                local v = tonumber(Value) or 25000
+                if v ~= v then v = 25000 end
+                _G.GoalCashAmount = math.clamp(math.floor(v), 25000, 1750000)
+            end,
+        })
+
+        Left:Label({ Name = "When reached = Client Kick" })
+
+        local StatusLabel = Right:Label({ Name = "[🍚] Status: Idle" })
+        local MoneyLabel = Right:Label({ Name = "[💸] Marshmallow Made: $0" })
+        local BagsLabel = Right:Label({ Name = "[🍚] Marshmallow: 0" })
+        local SmallLabel = Right:Label({ Name = "[🍚] Small: 0" })
+        local MediumLabel = Right:Label({ Name = "[🍚] Medium: 0" })
+        local LargeLabel = Right:Label({ Name = "[🍚] Large: 0" })
+        local RuntimeLabel = Right:Label({ Name = "[⏰] Runtime = 00:00:00" })
+        local SoldLabel = Right:Label({ Name = "[💰] Sold = 0" })
+
+        local function setLabel(ref, text)
+            pcall(function()
+                if type(ref) ~= "table" then return end
+                if ref.Items and ref.Items.Title then
+                    local title = ref.Items.Title
+                    if typeof(title) == "Instance" then
+                        title.Text = text
+                    elseif title.Instance then
+                        title.Instance.Text = text
+                    end
+                end
+            end)
+        end
+
+        local function formatMoney(n)
+            local str = tostring(math.floor(tonumber(n) or 0)):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+            return "$" .. str
+        end
+
+        local function formatTime(seconds)
+            local h = math.floor(seconds / 3600)
+            local m = math.floor((seconds % 3600) / 60)
+            local s = math.floor(seconds % 60)
+            return string.format("%02d:%02d:%02d", h, m, s)
+        end
+
+        task.spawn(function()
+            while true do
+                task.wait(0.5)
+                pcall(function()
+                    local phase = tostring(_G.Phase or "")
+                    local st = "Idle"
+                    if _G.AutoFully then
+                        st = (phase ~= "" and phase) or "Running"
+                    end
+                    setLabel(StatusLabel, "[🍚] Status: " .. st)
+
+                    local currentMoney = 0
+                    pcall(function()
+                        local text = game:GetService("Players").LocalPlayer.PlayerGui.PlayerUI.Money.Amount.Text
+                        text = text:gsub("%$", ""):gsub(",", "")
+                        currentMoney = tonumber(text) or 0
+                    end)
+                    local earned = 0
+                    if _G.startMoney then earned = math.max(0, currentMoney - _G.startMoney) end
+
+                    setLabel(MoneyLabel, "[💸] Marshmallow Made: " .. formatMoney(earned))
+                    setLabel(BagsLabel, "[🍚] Marshmallow: " .. tostring(_stats.BagsMade or _G.TotalMS or 0))
+                    setLabel(SmallLabel, "[🍚] Small: " .. tostring(_stats.SmallMade or 0))
+                    setLabel(MediumLabel, "[🍚] Medium: " .. tostring(_stats.MediumMade or 0))
+                    setLabel(LargeLabel, "[🍚] Large: " .. tostring(_stats.LargeMade or 0))
+                    setLabel(SoldLabel, "[💰] Sold = " .. tostring(_G.TotalSold or _stats.BagsSold or 0))
+
+                    if _G.farmStartTime then
+                        setLabel(RuntimeLabel, "[⏰] Runtime = " .. formatTime(os.clock() - _G.farmStartTime))
+                    else
+                        setLabel(RuntimeLabel, "[⏰] Runtime = 00:00:00")
+                    end
+
+                    if _G.GoalCashEnabled then
+                        local limitAmt = tonumber(_G.GoalCashAmount) or 25000
+                        if currentMoney >= 1750000 or currentMoney >= limitAmt then
+                            _G.GoalCashEnabled = false
+                            _G.AutoFully = false
+                            stopReq = true
+                            task.wait(1.2)
+                            pcall(function()
+                                game:GetService("Players").LocalPlayer:Kick("Kernware — Goal completed.")
+                            end)
+                        end
+                    end
+                end)
+            end
+        end)
+
+        -- ========== PALETTE: Colorpicker nativo de la lib ==========
+        local themeLast = {
+            accent = WHITE,
+            glow = WHITE,
+            text_color = Color3.fromRGB(221, 223, 222),
+            background = Color3.fromRGB(17, 19, 19),
+            inline = Color3.fromRGB(25, 27, 27),
+            window_outline = Color3.fromRGB(0, 0, 0),
+            visible_backgrounds = Color3.fromRGB(20, 23, 22),
+            deselected = Color3.fromRGB(89, 91, 91),
+        }
+
+        -- Solo personaliza la UI del script (Library:RefreshTheme). NUNCA toca PlayerGui / botones del juego.
+        local function applyThemeColor(key, color)
+            if typeof(color) ~= "Color3" then return end
+            pcall(function()
+                Library:RefreshTheme(key, color)
+            end)
+            themeLast[key] = color
+        end
+
+        local function addPicker(section, label, flag, key, defaultCol)
+            themeLast[key] = defaultCol
+            local ok, err = pcall(function()
+                section:Label({ Name = label }):Colorpicker({
+                    Name = label,
+                    Flag = flag,
+                    Color = defaultCol,
+                    Callback = function(col)
+                        if typeof(col) ~= "Color3" then return end
+                        applyThemeColor(key, col)
+                        -- Glow controla también accent (un solo picker)
+                        if key == "glow" then
+                            applyThemeColor("accent", col)
+                        end
+                    end,
+                })
+            end)
+            if not ok then
+                warn("[Kernware] picker " .. label .. ": " .. tostring(err))
+            end
+        end
+
+        -- Solo Glow (accent se sincroniza internamente). Default blanco.
+        addPicker(ThemeSec, "Glow", "K_Glow", "glow", WHITE)
+        addPicker(ThemeSec, "Text Color", "K_Text", "text_color", Color3.fromRGB(221, 223, 222))
+        addPicker(ThemeSec, "Background", "K_BG", "background", Color3.fromRGB(17, 19, 19))
+        addPicker(ThemeSec, "Inline", "K_Inline", "inline", Color3.fromRGB(25, 27, 27))
+        addPicker(ThemeSec, "Visible BG", "K_VisBG", "visible_backgrounds", Color3.fromRGB(20, 23, 22))
+        addPicker(ThemeSec, "Outline", "K_Outline", "window_outline", Color3.fromRGB(0, 0, 0))
+        addPicker(ThemeSec, "Deselected", "K_Desel", "deselected", Color3.fromRGB(89, 91, 91))
+
+        -- Re-aplicar blanco tras un momento (la lib a veces pinta accent rojo al construir)
+        task.spawn(function()
+            task.wait(0.4)
+            pcall(function()
+                if Library.RefreshTheme then
+                    Library:RefreshTheme("accent", WHITE)
+                    Library:RefreshTheme("glow", WHITE)
+                end
+            end)
+            task.wait(0.6)
+            pcall(function()
+                if Library.RefreshTheme then
+                    Library:RefreshTheme("accent", WHITE)
+                    Library:RefreshTheme("glow", WHITE)
+                end
+            end)
+        end)
+
+        getgenv().Library = Library
+        getgenv()._LibraryReady = true
+        print("[Kernware] Nexium + NIGGASS UI loaded (color pickers only, no game theme leak)")
+    end)
+
+    if not ok then
+        warn("[Kernware UI] failed: " .. tostring(err))
+    end
+end)
